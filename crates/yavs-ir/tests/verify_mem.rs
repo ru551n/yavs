@@ -1,5 +1,5 @@
 //! The undefined-use check needs memory roughly linear in the function, not blocks times
-//! registers (#1168). Its own test binary: it installs a counting allocator.
+//! registers (#1168). Its own test binary: it reads the peak resident set of the process.
 
 use yavs_diag::{FileId, Span};
 use yavs_ir::*;
@@ -41,7 +41,9 @@ fn long_chain_verifies_in_linear_memory() {
     fb.finish();
     let Some(base) = hwm_kib() else { return };
     pb.finish().expect("valid chain");
-    let grew = hwm_kib().unwrap() - base;
+    // The kernel's reading can drop by a few hundred KiB between two reads; release builds skip
+    // the check and allocate almost nothing, so a plain subtraction underflowed.
+    let grew = hwm_kib().unwrap().saturating_sub(base);
     // The dense sets took N * N / 8 = 50 MB; the rest of the work is a few MB.
     assert!(grew < 16 << 10, "verifier raised the peak by {grew} KiB");
 }

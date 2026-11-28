@@ -5,8 +5,8 @@ use rustc_hash::FxHashMap as HashMap;
 
 use yavs_diag::Span;
 use yavs_ir::{
-    AttrKind, BoolOp, CmpOp, ConstData, Dir, FOp, FUnOp, IntOp, IntUnOp, LOp, PhysOp, Reg, RegTy,
-    StmtKind, Ty, TyId, Width,
+    AttrKind, BoolOp, CmpOp, ConstData, Dir, FOp, FUnOp, FuncKind, IntOp, IntUnOp, LOp, PhysOp,
+    Reg, RegTy, StmtKind, Ty, TyId, Width,
 };
 use yavs_ir::{CheckKind, Inst};
 use yavs_sem::decl::{Alias, Body, DeclKind, ObjClass, ObjRole, Param, Subprogram};
@@ -589,48 +589,29 @@ impl<'a> Fx<'a, '_> {
         }
         // Without `--init-x` a literal's metavalues are `0`: mapped as a read from outside is.
         if lit && (self.cx.opts.init_x || mode != 0) {
-            let (file, line, col) = db.sources.get(span.file).site(span.start);
-            let salt = self.int(yavs_logic::start::lit_salt(file, line, col) as i64);
-            let mode = self.int(i64::from(mode));
+            if let (V::A(..), Some(tid), ExprKind::Obj(d)) = (v, tid, &e.kind)
+                && let Some(v) = self.two_shadow(id, *d, (v, tid), flat, mode, span)?
+            {
+                return Ok(v);
+            }
             return match (v, tid) {
-                (V::S(code), _) => match self.native(
-                    "yavs.two.lit_code",
-                    None,
-                    &[code, salt, mode],
-                    Some(e.subtype),
-                    span,
-                )? {
-                    Some(v @ V::S(_)) => Ok(v),
-                    _ => Err(self.cx.ice(span, "a two-state literal that is no scalar")),
-                },
-                // A literal of records: every logic element, numbered as the region numbers it.
-                (V::A(data, desc), Some(tid)) if !flat => {
-                    let (size, _) = self.layout(tid, desc);
-                    let copy = self.alloc_val(size, tid, Some(desc));
-                    self.emit(Inst::Copy {
-                        dst: copy,
-                        src: data,
-                        bytes: size,
-                    });
-                    self.native(
-                        "yavs.two.lit_rec",
-                        Some(tid),
-                        &[copy, desc, salt, mode],
+                (V::S(code), _) => {
+                    let (file, line, col) = db.sources.get(span.file).site(span.start);
+                    let salt = self.int(yavs_logic::start::lit_salt(file, line, col) as i64);
+                    let mode = self.int(i64::from(mode));
+                    match self.native(
+                        "yavs.two.lit_code",
                         None,
+                        &[code, salt, mode],
+                        Some(e.subtype),
                         span,
-                    )?;
-                    Ok(V::A(copy, desc))
+                    )? {
+                        Some(v @ V::S(_)) => Ok(v),
+                        _ => Err(self.cx.ice(span, "a two-state literal that is no scalar")),
+                    }
                 }
-                (V::A(data, desc), Some(tid)) => {
-                    let (size, count) = self.layout(tid, desc);
-                    let copy = self.alloc_val(size, tid, Some(desc));
-                    self.emit(Inst::Copy {
-                        dst: copy,
-                        src: data,
-                        bytes: size,
-                    });
-                    self.native("yavs.two.lit", None, &[copy, count, salt, mode], None, span)?;
-                    Ok(V::A(copy, desc))
+                (V::A(_, desc), Some(tid)) => {
+                    Ok(V::A(self.two_lit_copy(v, tid, flat, mode, span)?, desc))
                 }
                 (V::A(..), None) => Err(self.cx.ice(span, "a two-state array without a type")),
             };
@@ -667,6 +648,216 @@ impl<'a> Fx<'a, '_> {
             }
             (V::A(..), None) => return Err(self.cx.ice(span, "a two-state array without a type")),
         })
+    }
+
+    /// `--two-state`: a copy of the composite literal value `v` of `tid` mapped as the literal of
+    /// the site `span` in `mode` (`yavs.two.lit_rec` for records, `yavs.two.lit` for logic arrays).
+    fn two_lit_copy(&mut self, v: V, tid: TyId, flat: bool, mode: u8, span: Span) -> R<Reg> {
+        let V::A(data, desc) = v else {
+            return Err(self
+                .cx
+                .ice(span, "a two-state literal that is no composite"));
+        };
+        let (size, count) = self.layout(tid, desc);
+        let copy = self.alloc_val(size, tid, Some(desc));
+        self.emit(Inst::Copy {
+            dst: copy,
+            src: data,
+            bytes: size,
+        });
+        self.two_lit_map((copy, desc, count), tid, flat, mode, span)?;
+        Ok(copy)
+    }
+
+    /// `--two-state`: the value at `data` (of `count` logic elements when `flat`) mapped in place
+    /// as the literal of the site `span` in `mode`.
+    fn two_lit_map(
+        &mut self,
+        (data, desc, count): (Reg, Reg, Reg),
+        tid: TyId,
+        flat: bool,
+        mode: u8,
+        span: Span,
+    ) -> R<()> {
+        let (file, line, col) = self.db.sources.get(span.file).site(span.start);
+        let salt = self.int(yavs_logic::start::lit_salt(file, line, col) as i64);
+        let mode = self.int(i64::from(mode));
+        if flat {
+            self.native("yavs.two.lit", None, &[data, count, salt, mode], None, span)?;
+        } else {
+            // Every logic element of the records, numbered as the region numbers it.
+            let args = [data, desc, salt, mode];
+            self.native("yavs.two.lit_rec", Some(tid), &args, None, span)?;
+        }
+        Ok(())
+    }
+
+    /// `--two-state`: the value `v` of constant `d` read as a whole at `id` in a process body,
+    /// mapped as the literal of that site (as `yavs.two.lit_rec` or `yavs.two.lit` maps it at the
+    /// read): a copy made once per process in its declarative part. Only a constant of instance
+    /// or package data, which no longer changes once the process runs; `None` elsewhere. A size
+    /// known at run time only is checked there: over the cap the read maps as before.
+    fn two_shadow(
+        &mut self,
+        id: ExprId,
+        d: DeclId,
+        (v, tid): (V, TyId),
+        flat: bool,
+        mode: u8,
+        span: Span,
+    ) -> R<Option<V>> {
+        let (Some(_), V::A(_, site_desc)) = (self.proc_decl, v) else {
+            return Ok(None);
+        };
+        let d = self.deferred_completion(d).unwrap_or(d);
+        let stored = matches!(
+            self.cx.objs.get(&d),
+            Some(
+                Obj::Fixed { space, .. } | Obj::Array { space, .. } | Obj::InstArray { space, .. }
+            ) if matches!(space, Space::Inst | Space::Pkg(_))
+        );
+        let known = self.static_size(d, tid, site_desc);
+        if self.kind != FuncKind::Process
+            || self.depth != 0
+            || !stored
+            || known.is_some_and(|n| n > TWO_SHADOW_MAX)
+        {
+            return Ok(None);
+        }
+        let checked = known.is_none();
+        let off = match self.two_shadow.get(&id) {
+            Some(&off) => off,
+            None => self.two_shadow_make((id, d), tid, (checked, flat, mode), span)?,
+        };
+        let slot = self.addr(Space::Frame(self.depth), off);
+        let data = self.load(slot, Width::B8, RegTy::Ptr);
+        if !checked {
+            return Ok(Some(V::A(data, site_desc)));
+        }
+        // A constant over the size cap has no copy (a null slot): mapped at the read.
+        let word = self.load(slot, Width::B8, RegTy::I64);
+        let zero = self.int(0);
+        let null = self.cmp(CmpOp::Eq, word, zero);
+        let res = self.reg(RegTy::Ptr);
+        let (slow, fast, join) = (self.block(), self.block(), self.block());
+        self.branch(null, slow, fast);
+        self.at(slow);
+        let copy = self.two_lit_copy(v, tid, flat, mode, span)?;
+        self.emit(Inst::Move {
+            dst: res,
+            src: copy,
+        });
+        self.jump(join);
+        self.at(fast);
+        self.emit(Inst::Move {
+            dst: res,
+            src: data,
+        });
+        self.jump(join);
+        self.at(join);
+        Ok(Some(V::A(res, site_desc)))
+    }
+
+    /// [`Fx::two_shadow`]: the frame slot `[data, handle]` of the copy for read site `id`, made
+    /// and mapped at the end of the declarative part (`checked`: a null slot over the cap).
+    fn two_shadow_make(
+        &mut self,
+        (id, d): (ExprId, DeclId),
+        tid: TyId,
+        (checked, flat, mode): (bool, bool, u8),
+        span: Span,
+    ) -> R<u32> {
+        let Some((decl_end, (pstmt, _))) = self.proc_decl else {
+            return Err(self.cx.ice(span, "a constant copy outside a process body"));
+        };
+        let (here, live, cur) = (self.fb.current(), self.live, self.cur);
+        let old = self.fb.set_stmt(Some(pstmt));
+        // At the end of the declarative part (before its jump), as `sigcopy_of` makes its copies.
+        let code = self.fb.take(decl_end);
+        let Some(((jump, js), keep)) = code.split_last() else {
+            return Err(self.cx.ice(span, "empty end of a declarative part"));
+        };
+        self.fb.splice(decl_end, 0, keep.to_vec());
+        let head = self.fb.block();
+        self.fb.at(decl_end);
+        self.fb.emit(Inst::Br { to: head });
+        self.fb.at(head);
+        self.live = true;
+        let V::A(src, desc) = self.read_obj(d, span)? else {
+            return Err(self.cx.ice(span, "a composite constant read as a scalar"));
+        };
+        let ds = self.desc_size(tid);
+        let (size, count) = self.layout(tid, desc);
+        let off = self.fb.slot(16, 8);
+        self.fb.root(off + 8, yavs_ir::RootKind::Handle);
+        let done = self.block();
+        if checked {
+            let cap = self.int(TWO_SHADOW_MAX as i64);
+            let big = self.cmp(CmpOp::Gt, size, cap);
+            let (skip, make) = (self.block(), self.block());
+            self.branch(big, skip, make);
+            self.at(skip);
+            let slot = self.addr(Space::Frame(self.depth), off);
+            let zero = self.int(0);
+            self.store(slot, zero, Width::B8);
+            let at = self.offset(slot, 8);
+            self.store(at, zero, Width::B8);
+            self.jump(done);
+            self.at(make);
+        }
+        let h = self.reg(RegTy::Handle);
+        self.emit(Inst::NewFill {
+            dst: h,
+            ty: tid,
+            desc,
+            dsize: ds,
+            data: src,
+            size,
+            fill: 0,
+            shared: false,
+        });
+        let (h, data, cdesc) = self.new_object_end(h, ds)?;
+        self.two_lit_map((data, cdesc, count), tid, flat, mode, span)?;
+        let slot = self.addr(Space::Frame(self.depth), off);
+        self.store(slot, data, Width::B8);
+        let at = self.offset(slot, 8);
+        self.store(at, h, Width::B8);
+        self.jump(done);
+        self.at(done);
+        self.fb.set_stmt(*js);
+        self.fb.emit(*jump);
+        self.fb.set_stmt(old);
+        self.fb.at(here);
+        self.live = live;
+        self.cur = cur;
+        self.two_shadow.insert(id, off);
+        Ok(off)
+    }
+
+    /// The size of object `d` of `tid` whose descriptor is at `desc`, when that descriptor is a
+    /// constant of the pool, none is needed or the object's subtype is static.
+    fn static_size(&mut self, d: DeclId, tid: TyId, desc: Reg) -> Option<u64> {
+        let n = self.desc_size(tid) as usize;
+        let pooled = match self.const_regs.get(&desc) {
+            Some(&c) => match self.fb.program().consts().get(c) {
+                Some(ConstData::Bytes(b)) => b.get(..n).map(<[u8]>::to_vec),
+                _ => None,
+            },
+            None => None,
+        };
+        let desc = match (n, pooled) {
+            (0, _) => Vec::new(),
+            (_, Some(b)) => b,
+            _ => {
+                let db = self.db;
+                let st = ty::obj_subtype(db, d)?;
+                let c = &db.subtypes[st].constraint;
+                let b = crate::composite::static_desc(db, self.fb.program(), db.base(st), c, tid)?;
+                (b.len() == n).then_some(b)?
+            }
+        };
+        let p = self.fb.program();
+        Some(Ty::layout(p.types(), p.consts(), tid, &desc).ok()?.0.size)
     }
 
     /// `--two-state`: the folded composite at `data` (a constant of the pool, its descriptor
@@ -7786,6 +7977,9 @@ const CHAIN_AHEAD: usize = 256;
 /// `--two-state`: bytes of a constant above which a part read by a run-time index maps at the
 /// read, not in a copy of its own (`Fx::two_lit_const`).
 const TWO_PART_MAX: u64 = 1 << 20;
+
+/// [`Fx::two_shadow`]: the largest constant copied per read site and process.
+const TWO_SHADOW_MAX: u64 = 1 << 16;
 
 /// The left operand of call `e` when it is a call itself (one link of a chain). A `&` of
 /// scalar elements is no link: its lowering takes the chain below it in one (`cat_items`).

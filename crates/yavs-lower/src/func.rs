@@ -388,6 +388,11 @@ pub(crate) struct Fx<'a, 'b> {
     pub local_files: Vec<(u32, String, TyId)>,
     /// A process with a sensitivity list: its whole-value reads of composite signals (#630).
     pub sigcopy: Option<SigCopies>,
+    /// A process body: the block that ends its declarative part and the process statement.
+    pub proc_decl: Option<(BlockId, (yavs_ir::StmtId, Span))>,
+    /// `--two-state`: per constant read site of a process body, the frame slot of the copy of
+    /// the constant mapped as a literal there, made once in the declarative part (`Fx::two_shadow`).
+    pub two_shadow: rustc_hash::FxHashMap<ExprId, u32>,
     /// The bounds `(left, right, dir)` a one-dimensional descriptor was made from in a block
     /// (`Inst::MakeDope`; only valid in that block), so a native `ieee` call takes them as values (#697).
     pub made_dopes: Vec<(BlockId, Reg, (Reg, Reg, Reg))>,
@@ -466,6 +471,8 @@ impl<'a, 'b> Fx<'a, 'b> {
             writeback_parts: Vec::new(),
             local_files: Vec::new(),
             sigcopy: None,
+            proc_decl: None,
+            two_shadow: Default::default(),
             made_dopes: Vec::new(),
             const_regs: Default::default(),
             target_dope: None,
@@ -2678,6 +2685,7 @@ fn process(
     let decl_end = fx.fb.current();
     fx.jump(top);
     fx.at(top);
+    fx.proc_decl = Some((decl_end, (pstmt, st.span)));
     if matches!(
         &st.kind,
         HStmt::Process {

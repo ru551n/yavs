@@ -209,6 +209,14 @@ case!(
     &["--two-state", "--init-x=1"],
     [("two_lit_calls", Max(0)), ("two_lit_rec_mapped", Max(0))]
 );
+// `--two-state --init-x=1`: record constants whose values are not folded (made by a function) read
+// whole at every edge map once per process and read site, in its declarative part (601 calls before).
+case!(
+    two_state_litobj,
+    "acc=1500",
+    &["--two-state", "--init-x=1"],
+    [("two_lit_calls", Max(3)), ("two_lit_rec_mapped", Max(2))]
+);
 // A pure function scanning a constant table, called with six arguments in turn, stays a call the
 // memo of pure calls answers: inlined, its loop ran at every call (16695 ops).
 case!(

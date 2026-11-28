@@ -18192,7 +18192,12 @@ neighbouring blocks had different address values and Cranelift's alias analysis 
   array) reads a copy of the constant made for that read site (`ConstData::TwoLit` with a path from the deepest folded
   prefix), each part it can select mapped once, numbered from its own first element as the map at the read numbered
   it, so the bits are those of before for every fill; a part with a slice step, or of a constant above 1 MiB, keeps
-  its call.
+  its call. A constant whose value is not folded (made by a function, built from other constants, a deferred one) and
+  that lives in instance or package data, read as a whole in a process body, reads a copy made once per process and
+  read site at the end of the process's declarative part and mapped there by the same call with the site's salt and
+  mode (`Fx::two_shadow`): such a constant no longer changes once processes run, so the bits are those of before. A
+  read in a subprogram, of a constant in a frame, or of one above 64 KiB (checked when the process starts if its size
+  is known at run time only) keeps its call.
 - **A memoised function that loops stays a call** (2026-11-28, with A87): the inliner leaves a call of a pure function
   the memo of pure calls answers and whose own body loops and calls (`Program::memo_keeps_call`). Inlined, every call
   runs the loop: a trace's instruction decoder, a scan of a constant table, became small enough to inline once its

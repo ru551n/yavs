@@ -574,3 +574,39 @@ fn constants_and_splats_keep_their_bits_when_mapped_once() {
         }
     }
 }
+
+/// A87: a part of a constant read by a run-time index (an element, a field of one, a row of a
+/// logic array, a two-level chain) reads a copy of the constant mapped once per site under the
+/// run's `--init-x`, each part numbered from its own first element: the bits main gave by
+/// mapping at every read, for every fill, tier and mode (`litpart.out`: one line per fill, the
+/// reports of a run joined by ` | `).
+#[test]
+fn run_time_indexed_parts_keep_their_bits() {
+    let dir = tempdir("twostate-litpart");
+    analyze(&dir, "litpart.vhd");
+    let want = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cycle/litpart.out"),
+    )
+    .unwrap();
+    for case in want.lines() {
+        let (flags, want) = case.split_once(": ").unwrap();
+        let flags = flags.trim_start_matches("four");
+        let want: Vec<&str> = want.split(" | ").collect();
+        for t in tiers() {
+            for cycle in [None, Some("--cycle")] {
+                let mut args = vec!["run", "--work=work:lib"];
+                args.extend(flags.split_whitespace());
+                args.extend(&t);
+                args.extend(cycle);
+                args.push("cycle_litpart");
+                let o = yavs(&dir, &args);
+                let out = String::from_utf8_lossy(&o.stdout);
+                let got: Vec<&str> = out
+                    .lines()
+                    .filter_map(|l| l.find("v=").map(|i| &l[i..]))
+                    .collect();
+                assert!(o.status.success() && got == want, "{args:?}: {out}");
+            }
+        }
+    }
+}

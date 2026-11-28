@@ -46,7 +46,8 @@ pub use program::{
     bytes, flat_elem_results, lazy_bodies, note_restart, optimised_functions, restarted_calls,
 };
 pub use ty::{
-    DOPE_DIM_BYTES, Field, Layout, LayoutError, LogicKind, Refl, ReflKind, TwoLeaf, Ty, dim_len,
+    DOPE_DIM_BYTES, Field, Layout, LayoutError, LogicKind, PART_EACH, Refl, ReflKind, TwoLeaf, Ty,
+    dim_len,
 };
 pub use verify::VerifyError;
 pub use yavs_kernel::StmtId;

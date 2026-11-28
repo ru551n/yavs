@@ -192,14 +192,14 @@ case!(
     &["--two-state"],
     [("ops", Max(32000))]
 );
-// `--two-state --init-x=1`: a record constant with metavalues read at every edge maps each value
-// once (a map per read cost Microwatt three quarters more instructions): the element of the table
-// read by a run-time index is the call left, its values taken from the cache.
+// `--two-state --init-x=1`: a record constant with metavalues read at every edge maps once per
+// run (a map per read cost Microwatt three quarters more instructions), the element of the table
+// read by a run-time index too, from a copy of the table made for that read (300 calls before).
 case!(
     two_state_reclit,
     "acc=",
     &["--two-state", "--init-x=1"],
-    [("two_lit_rec_mapped", Max(8)), ("two_lit_calls", Max(310))]
+    [("two_lit_rec_mapped", Max(0)), ("two_lit_calls", Max(0))]
 );
 // `--two-state --init-x=1`: constants read whole map once per run, a `(others => '0')` of a run-time
 // length not at all: no literal map is called at a read (A87; 1200 calls before).

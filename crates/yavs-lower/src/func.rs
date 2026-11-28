@@ -295,6 +295,10 @@ pub(crate) fn resolver(db: &Db, pb: &mut ProgramBuilder, cx: &mut Cx, d: DeclId)
     Ok(f)
 }
 
+/// `--two-state`: a part read by a run-time index (`Fx::two_part`): the part, its site's salt, its
+/// mode and its path.
+pub(crate) type TwoPart = (ExprId, u64, u8, Vec<u32>);
+
 /// Lowering state of one function.
 pub(crate) struct Fx<'a, 'b> {
     pub db: &'a Db,
@@ -364,6 +368,11 @@ pub(crate) struct Fx<'a, 'b> {
     /// `--two-state`: prefixes lowered for an element, slice or field that maps itself
     /// (`Fx::prefix_value`).
     pub two_raw: std::collections::HashSet<ExprId>,
+    /// `--two-state`: per folded prefix of a part read by a run-time index, that part, its site's
+    /// salt, mode and path (`Fx::two_part_site`); the parts whose prefix `prefix_value` read
+    /// from a constant mapped for them (`two_parted`, not mapped again).
+    pub two_part: rustc_hash::FxHashMap<ExprId, TwoPart>,
+    pub two_parted: std::collections::HashSet<ExprId>,
     /// The `GUARD` signal of the enclosing guarded block (guarded assignments).
     pub guard: Option<DeclId>,
     /// Copy-out after the call being lowered: (frame slot of the temporary, the actual's
@@ -450,6 +459,8 @@ impl<'a, 'b> Fx<'a, 'b> {
             two_zkeep: Default::default(),
             two_cmp: Default::default(),
             two_raw: Default::default(),
+            two_part: Default::default(),
+            two_parted: Default::default(),
             guard: None,
             writeback: Vec::new(),
             writeback_parts: Vec::new(),

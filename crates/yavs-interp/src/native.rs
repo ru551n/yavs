@@ -1272,7 +1272,7 @@ fn two_lit_rec(
     }
     crate::census::lit_rec_mapped();
     let v = m.wr(data, size)?;
-    two_map_lit(&rt.prog, ty, &key.3, v, salt, mode)?;
+    two_map_lit(&rt.prog, (ty, &key.3, &[]), v, salt, mode)?;
     let out = v.to_vec().into_boxed_slice();
     LIT_REC.with_borrow_mut(|(_, c)| {
         // ponytail: forgets everything past the cap; an LRU if many distinct values are hot.
@@ -1286,25 +1286,20 @@ fn two_lit_rec(
 
 /// [`two_code`] on every logic element of the literal value `v` of `ty` under `desc`, each
 /// numbered as cycle mode's region numbers the elements of that literal (`Ty::two_lit_leaves`):
-/// `yavs.two.lit_rec`, and a `ConstData::TwoLit` mapped once per run.
+/// `yavs.two.lit_rec`, and a `ConstData::TwoLit` mapped once per run, whose `path` maps each
+/// part it selects as a literal of its own (`Ty::two_part_leaves`).
 pub(crate) fn two_map_lit(
     prog: &yavs_ir::Program,
-    ty: TyId,
-    desc: &[u8],
+    (ty, desc, path): (TyId, &[u8], &[u32]),
     v: &mut [u8],
     salt: u64,
     mode: u64,
 ) -> R<()> {
     let mut leaves = Vec::new();
-    Ty::two_lit_leaves(
-        &prog.types,
-        &prog.consts,
-        (ty, desc, 0),
-        usize::MAX,
-        &mut leaves,
-    )
-    .map_err(layout_err)?;
-    for (leaf, first) in leaves {
+    Ty::two_part_leaves(&prog.types, &prog.consts, (ty, desc, 0), path, &mut leaves)
+        .map_err(layout_err)?;
+    let fill = run_fill();
+    for (leaf, first, row) in leaves {
         match leaf {
             yavs_ir::TwoLeaf::Byte(off) => {
                 let b = (v.get_mut(off as usize))
@@ -1315,7 +1310,18 @@ pub(crate) fn two_map_lit(
                 let (o, len) = (off as usize, n.div_ceil(64) as usize * 32);
                 let p = (v.get_mut(o..o + len))
                     .ok_or_else(|| ice("a two-state leaf outside its value"))?;
-                two_planes(p, n, salt, first, mode, run_fill());
+                if row == 0 || !matches!(fill, yavs_logic::start::Fill::Random(_)) {
+                    two_planes(p, n, salt, first, mode, fill);
+                    continue;
+                }
+                // Rows of a logic array: each element numbered within its row.
+                for i in 0..n {
+                    let c = plane_get(p, i);
+                    let t = two_code_in(c, salt, i % row, mode, fill);
+                    if t != c {
+                        plane_set(p, i, t);
+                    }
+                }
             }
         }
     }

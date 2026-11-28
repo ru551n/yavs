@@ -18188,8 +18188,11 @@ neighbouring blocks had different address values and Cranelift's alias analysis 
   when it starts, under its `--init-x` (`ConstData::TwoLit`; the fill never enters compiled code), per read site as
   before; without `--init-x` a literal map with no mode bit is the map of a read from outside (`To01`), with no call;
   an `(others => '0')` of a run-time length is not mapped at all, and the native maps 64 elements at a time under
-  `--init-x=0` or `1`. A part of a constant read by a run-time index with `--init-x` given keeps its call (its cache
-  of 82cefca25 the fallback).
+  `--init-x=0` or `1`. A part of a constant read by a run-time index (an element, a field of one, a row of a logic
+  array) reads a copy of the constant made for that read site (`ConstData::TwoLit` with a path from the deepest folded
+  prefix), each part it can select mapped once, numbered from its own first element as the map at the read numbered
+  it, so the bits are those of before for every fill; a part with a slice step, or of a constant above 1 MiB, keeps
+  its call.
 - **A memoised function that loops stays a call** (2026-11-28, with A87): the inliner leaves a call of a pure function
   the memo of pure calls answers and whose own body loops and calls (`Program::memo_keeps_call`). Inlined, every call
   runs the loop: a trace's instruction decoder, a scan of a constant table, became small enough to inline once its

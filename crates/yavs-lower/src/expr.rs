@@ -302,11 +302,18 @@ impl<'a> Fx<'a, '_> {
             self.two_splat.insert(a.value);
         }
         let spine = self.chain_ahead(id)?;
+        let part = self.two_part_site(id);
+        if let Some((base, req)) = part.clone() {
+            self.two_part.insert(base, req);
+        }
         let mut v = self.expr_value(id)?;
+        if let Some((base, _)) = part {
+            self.two_part.remove(&base);
+        }
         if self.cx.opts.init_x && !self.two && self.cx.x_sites.contains(&id) {
             v = self.x_value(id, v)?;
         }
-        if self.two && !self.two_raw.contains(&id) {
+        if self.two && !self.two_raw.contains(&id) && !self.two_parted.remove(&id) {
             v = self.two_value(id, v)?;
         }
         if spine.iter().any(|x| self.ahead.remove(x).is_some()) {
@@ -417,7 +424,77 @@ impl<'a> Fx<'a, '_> {
         if fresh {
             self.two_raw.remove(&prefix);
         }
+        // A part read by a run-time index reads a constant of its own, its parts mapped (A87).
+        if let Some((part, salt, mode, path)) = self.two_part.remove(&prefix)
+            && let Ok(V::A(data, desc)) = v
+            && let Ok(tid) = self.ty(
+                self.db.base(self.db.exprs[prefix].subtype),
+                self.db.exprs[prefix].span,
+            )
+            && let Some(k) = self.two_lit_const(tid, data, desc, (salt, mode), path)
+        {
+            self.two_parted.insert(part);
+            return Ok(V::A(k, desc));
+        }
         v
+    }
+
+    /// `--two-state`: `id` is a part of a declared constant read by a run-time index (its index
+    /// and field steps from its deepest folded prefix, the base) that `two_value` would map as
+    /// a literal there: the base, and the part with its site's salt, its mode and its path.
+    fn two_part_site(&mut self, id: ExprId) -> Option<(ExprId, crate::func::TwoPart)> {
+        let db = self.db;
+        let e = &db.exprs[id];
+        if !self.two
+            || self.two_raw.contains(&id)
+            || self.two_splat.contains(&id)
+            || e.value.is_some()
+            || !self.root_obj(id).is_some_and(|d| self.two_constant(d))
+        {
+            return None;
+        }
+        // A part without logic elements (a string, an integer) is not mapped: no copy for it.
+        let t = db.base(e.subtype);
+        if !db.is_std_ulogic(t) {
+            let tid = self.ty(t, e.span).ok()?;
+            if !Ty::has_std_ulogic(self.fb.program().types(), tid) {
+                return None;
+            }
+        }
+        let mut path = Vec::new();
+        let mut at = id;
+        loop {
+            let x = &db.exprs[at];
+            if x.value.is_some() || matches!(x.kind, ExprKind::Const(_)) {
+                break;
+            }
+            at = match &x.kind {
+                ExprKind::Index { prefix, .. } => {
+                    path.push(yavs_ir::PART_EACH);
+                    *prefix
+                }
+                ExprKind::Field { prefix, elem } => {
+                    path.push(*elem);
+                    *prefix
+                }
+                // ponytail: a slice maps at the read (its numbering starts at a run-time bound).
+                _ => return None,
+            };
+        }
+        if path.is_empty() {
+            return None;
+        }
+        path.reverse();
+        let (file, line, col) = db.sources.get(e.span.file).site(e.span.start);
+        let salt = yavs_logic::start::lit_salt(file, line, col);
+        Some((at, (id, salt, self.two_mode(id, false), path)))
+    }
+
+    /// `--two-state`: the mode bits of `yavs.two.lit` for `id`.
+    fn two_mode(&self, id: ExprId, from_outside: bool) -> u8 {
+        u8::from(self.two_dash.contains(&id))
+            | if from_outside { 2 } else { 0 }
+            | if self.two_zkeep.contains(&id) { 4 } else { 0 }
     }
 
     /// `--two-state`: the value `v` of `id` with every logic element `0` or `1` (`Fx::two`): a
@@ -452,7 +529,6 @@ impl<'a> Fx<'a, '_> {
             return Ok(v);
         }
         let dash = self.two_dash.contains(&id);
-        let zkeep = self.two_zkeep.contains(&id);
         // A metavalue literal compared with a two-state value is never equal to it (A74).
         if folded.is_some() && self.two_cmp.contains(&id) {
             return Ok(v);
@@ -496,7 +572,7 @@ impl<'a> Fx<'a, '_> {
         }
         // A literal, or a value read from outside for a matching comparison (a generic mask):
         // `yavs.two.lit` keeps its `'-'` (mode bit 0), a read maps metavalues to `0` (bit 1).
-        let mode = u8::from(dash) | if from_outside { 2 } else { 0 } | if zkeep { 4 } else { 0 };
+        let mode = self.two_mode(id, from_outside);
         let lit = folded.is_some() || splat || constant || (from_outside && dash);
         if lit {
             // The literal's source site, as `x_value` and cycle mode's region draw from (A68).
@@ -506,7 +582,7 @@ impl<'a> Fx<'a, '_> {
             if folded.is_some()
                 && !splat
                 && let (V::A(data, desc), Some(tid)) = (v, tid)
-                && let Some(k) = self.two_lit_const(tid, data, desc, salt, mode)
+                && let Some(k) = self.two_lit_const(tid, data, desc, (salt, mode), Vec::new())
             {
                 return Ok(V::A(k, desc));
             }
@@ -595,14 +671,14 @@ impl<'a> Fx<'a, '_> {
 
     /// `--two-state`: the folded composite at `data` (a constant of the pool, its descriptor
     /// `desc` one too or none needed) as a constant mapped when the run starts, under its
-    /// `--init-x`: no map at the read (`ConstData::TwoLit`).
+    /// `--init-x`: no map at the read (`ConstData::TwoLit`; with a `path`, each part it selects).
     fn two_lit_const(
         &mut self,
         tid: TyId,
         data: Reg,
         desc: Reg,
-        salt: u64,
-        mode: u8,
+        (salt, mode): (u64, u8),
+        path: Vec<u32>,
     ) -> Option<Reg> {
         let src = *self.const_regs.get(&data)?;
         let n = self.desc_size(tid) as usize;
@@ -613,12 +689,20 @@ impl<'a> Fx<'a, '_> {
                 _ => return None,
             },
         };
+        // ponytail: a copy per read site; a table above this maps at the read.
+        let p = self.fb.program();
+        if !path.is_empty()
+            && Ty::layout(p.types(), p.consts(), tid, &desc).ok()?.0.size > TWO_PART_MAX
+        {
+            return None;
+        }
         let k = self.fb.program().konst(ConstData::TwoLit {
             src,
             ty: tid,
             desc,
             salt,
             mode,
+            path,
         });
         Some(self.const_addr(k))
     }
@@ -7698,6 +7782,10 @@ pub(crate) fn index_subtypes(db: &Db, t: yavs_sem::TypeId) -> Option<Vec<Subtype
 
 /// How long a chain of calls nested to the left must be to be lowered ahead (`chain_ahead`).
 const CHAIN_AHEAD: usize = 256;
+
+/// `--two-state`: bytes of a constant above which a part read by a run-time index maps at the
+/// read, not in a copy of its own (`Fx::two_lit_const`).
+const TWO_PART_MAX: u64 = 1 << 20;
 
 /// The left operand of call `e` when it is a call itself (one link of a chain). A `&` of
 /// scalar elements is no link: its lowering takes the chain below it in one (`cat_items`).

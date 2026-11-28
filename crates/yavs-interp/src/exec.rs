@@ -1470,12 +1470,12 @@ fn const_bytes(rt: &Runtime, c: yavs_ir::ConstId) -> R<&[u8]> {
                         desc,
                         salt,
                         mode,
+                        path,
                     } => {
                         let mut b = const_bytes(rt, *src)?.to_vec();
                         crate::native::two_map_lit(
                             &rt.prog,
-                            *ty,
-                            desc,
+                            (*ty, desc, path),
                             &mut b,
                             *salt,
                             (*mode).into(),

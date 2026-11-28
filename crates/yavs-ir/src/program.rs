@@ -1308,9 +1308,9 @@ pub enum ConstData {
     /// A logic array as runs of `(count, std_ulogic code)`, element 0 first; expands to
     /// bit-planes.
     Logic(Vec<(u64, u8)>),
-    /// `--two-state`: constant `src`, a value of `ty` under the descriptor bytes `desc`, as two-state
-    /// code reads the literal at the site of `salt` in `mode` (`yavs.two.lit_rec`): mapped once
-    /// when the run starts, under its `--init-x`, which never enters compiled code (A68).
+    /// `--two-state`: constant `src` (of `ty` under `desc`) as read at the site `salt` in `mode`,
+    /// mapped once per run under its `--init-x`, never in compiled code (A68); a `path` selects
+    /// the parts a run-time index reads, each mapped as a literal of its own (`Ty::two_part_leaves`).
     TwoLit {
         src: ConstId,
         ty: TyId,
@@ -1318,6 +1318,7 @@ pub enum ConstData {
         desc: Vec<u8>,
         salt: u64,
         mode: u8,
+        path: Vec<u32>,
     },
 }
 

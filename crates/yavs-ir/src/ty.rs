@@ -176,12 +176,6 @@ fn lit_leaves(
     if out.len() >= cap {
         return Err(LayoutError::TooLarge);
     }
-    let bytes = |c: ConstId| match consts.get(c) {
-        Some(ConstData::Bytes(b)) => Ok(b.clone()),
-        _ => Err(LayoutError::Malformed(format!(
-            "descriptor {c} is not a byte constant"
-        ))),
-    };
     let (lay, _) = Ty::layout(types, consts, ty, desc)?;
     match types.get(ty) {
         Some(Ty::Enum { .. }) => out.push((TwoLeaf::Byte(at), scale)),
@@ -189,37 +183,23 @@ fn lit_leaves(
             out.push((TwoLeaf::Planes(at, lay.count), scale * lay.count))
         }
         Some(Ty::Record { fields }) => {
-            let mut used = 0;
-            for (f, &off) in fields.iter().zip(&lay.offsets) {
-                let fdesc = match f.desc {
-                    Some(c) => bytes(c)?,
-                    None => {
-                        let n = Ty::desc_size(types, f.ty)
-                            .ok_or_else(|| LayoutError::Malformed("record field type".into()))?
-                            as usize;
-                        used += n;
-                        desc.get(used - n..used).unwrap_or(&[]).to_vec()
-                    }
-                };
+            for ((f, &off), fdesc) in fields
+                .iter()
+                .zip(&lay.offsets)
+                .zip(field_descs(types, consts, ty, desc)?)
+            {
                 lit_leaves(types, consts, (f.ty, &fdesc, at + off), scale, cap, out)?;
             }
         }
-        Some(Ty::Array {
-            elem,
-            elem_desc,
-            dims,
-        }) => {
-            let edesc = match elem_desc {
-                Some(c) => bytes(*c)?,
-                None => desc.get(usize::from(*dims) * 24..).unwrap_or(&[]).to_vec(),
-            };
+        Some(Ty::Array { .. }) => {
+            let (elem, edesc) = elem_desc(types, consts, ty, desc)?;
             let n = lay.count;
             for k in 0..n {
                 let s = scale * n + (n - 1 - k);
                 lit_leaves(
                     types,
                     consts,
-                    (*elem, &edesc, at + k * lay.stride),
+                    (elem, &edesc, at + k * lay.stride),
                     s,
                     cap,
                     out,
@@ -227,6 +207,125 @@ fn lit_leaves(
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// The descriptor bytes of each field of record `ty` under `desc`.
+fn field_descs(
+    types: &Types,
+    consts: &Consts,
+    ty: TyId,
+    desc: &[u8],
+) -> Result<Vec<Vec<u8>>, LayoutError> {
+    let Some(Ty::Record { fields }) = types.get(ty) else {
+        return Err(bad("field of a non-record type"));
+    };
+    let mut used = 0;
+    let mut out = Vec::with_capacity(fields.len());
+    for f in fields {
+        out.push(match f.desc {
+            Some(c) => const_bytes(consts, c)?.to_vec(),
+            None => {
+                let n =
+                    Ty::desc_size(types, f.ty).ok_or_else(|| bad("record field type"))? as usize;
+                used += n;
+                desc.get(used - n..used).unwrap_or(&[]).to_vec()
+            }
+        });
+    }
+    Ok(out)
+}
+
+/// The element type of array `ty` and its descriptor bytes under `desc`.
+fn elem_desc(
+    types: &Types,
+    consts: &Consts,
+    ty: TyId,
+    desc: &[u8],
+) -> Result<(TyId, Vec<u8>), LayoutError> {
+    let Some(Ty::Array {
+        elem,
+        elem_desc,
+        dims,
+    }) = types.get(ty)
+    else {
+        return Err(bad("element of a non-array type"));
+    };
+    Ok((
+        *elem,
+        match elem_desc {
+            Some(c) => const_bytes(consts, *c)?.to_vec(),
+            None => desc.get(usize::from(*dims) * 24..).unwrap_or(&[]).to_vec(),
+        },
+    ))
+}
+
+/// [`Ty::two_part_leaves`]: a step of a part path, every element of an array (any other step
+/// is the number of a record field).
+pub const PART_EACH: u32 = u32::MAX;
+
+/// The walk of [`Ty::two_part_leaves`].
+fn part_leaves(
+    types: &Types,
+    consts: &Consts,
+    (ty, desc, at): (TyId, &[u8], u64),
+    path: &[u32],
+    out: &mut Vec<(TwoLeaf, u64, u64)>,
+) -> Result<(), LayoutError> {
+    let Some((&step, rest)) = path.split_first() else {
+        let mut v = Vec::new();
+        lit_leaves(types, consts, (ty, desc, at), 0, usize::MAX, &mut v)?;
+        out.extend(v.into_iter().map(|(l, first)| (l, first, 0)));
+        return Ok(());
+    };
+    if !Ty::has_std_ulogic(types, ty) {
+        return Ok(());
+    }
+    let (lay, _) = Ty::layout(types, consts, ty, desc)?;
+    if Ty::logic_leaf(types, ty).is_some() {
+        // Rows of `m` elements, contiguous in the planes: element `e` is element `e % m` of its row.
+        let (mut t, mut d) = (ty, desc.to_vec());
+        for &s in path {
+            if s != PART_EACH {
+                return Err(bad("a field of a logic array"));
+            }
+            (t, d) = elem_desc(types, consts, t, &d)?;
+        }
+        let m = match types.get(t) {
+            Some(Ty::Enum { .. }) => 1,
+            _ => Ty::layout(types, consts, t, &d)?.0.count,
+        };
+        if m > 0 {
+            out.push((TwoLeaf::Planes(at, lay.count), 0, m));
+        }
+        return Ok(());
+    }
+    match types.get(ty) {
+        Some(Ty::Array { .. }) if step == PART_EACH => {
+            let (elem, edesc) = elem_desc(types, consts, ty, desc)?;
+            for k in 0..lay.count {
+                part_leaves(
+                    types,
+                    consts,
+                    (elem, &edesc, at + k * lay.stride),
+                    rest,
+                    out,
+                )?;
+            }
+        }
+        Some(Ty::Record { fields }) if (step as usize) < fields.len() => {
+            let f = step as usize;
+            let fdesc = &field_descs(types, consts, ty, desc)?[f];
+            part_leaves(
+                types,
+                consts,
+                (fields[f].ty, fdesc, at + lay.offsets[f]),
+                rest,
+                out,
+            )?;
+        }
+        _ => return Err(bad("a part path that does not fit its type")),
     }
     Ok(())
 }
@@ -388,6 +487,19 @@ impl Ty {
         out: &mut Vec<(TwoLeaf, u64)>,
     ) -> Result<(), LayoutError> {
         lit_leaves(types, consts, at, 0, cap, out)
+    }
+
+    /// [`Ty::two_lit_leaves`] of each part of a value of `ty` that `path` selects (steps from the
+    /// value: [`PART_EACH`] or a field number), each numbered as a literal of its own:
+    /// `(leaf, first, 0)`, or `(planes, 0, m)` for rows of `m` elements of a logic array.
+    pub fn two_part_leaves(
+        types: &Types,
+        consts: &Consts,
+        at: (TyId, &[u8], u64),
+        path: &[u32],
+        out: &mut Vec<(TwoLeaf, u64, u64)>,
+    ) -> Result<(), LayoutError> {
+        part_leaves(types, consts, at, path, out)
     }
 
     /// The logic kind of the scalar leaf when `ty` is a (possibly nested) logic array.

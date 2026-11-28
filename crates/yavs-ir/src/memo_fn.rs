@@ -405,6 +405,16 @@ impl Program {
             .as_deref()
     }
 
+    /// Whether calls of `id` stay calls: the memo can answer them and the function loops and
+    /// calls, a scan an inlined copy would run at every call (the inliner, `opt::inline`). A
+    /// small loop of its own (a count of ones) is inlined as before.
+    pub fn memo_keeps_call(&self, id: FuncId) -> bool {
+        self.memo_sig(id).is_some()
+            && (self.funcs.get(self.base_of(id))).is_some_and(|f| {
+                cyclic(self, f) && f.full().code.iter().any(|i| matches!(i, Inst::Call { .. }))
+            })
+    }
+
     fn work_out_sig(&self, id: FuncId, f: &Func) -> Option<Box<MemoSig>> {
         // The header decides most functions without decoding a body.
         if f.kind != FuncKind::Function

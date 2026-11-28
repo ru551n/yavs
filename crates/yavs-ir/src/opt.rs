@@ -613,6 +613,11 @@ pub fn wait_tries() -> u64 {
     inline::wait_tries()
 }
 
+/// Call sites the inliner left calls because the memo of pure calls answers the callee.
+pub fn memo_kept() -> u64 {
+    inline::memo_kept()
+}
+
 fn optimize_body_with(
     prog: &Program,
     id: FuncId,

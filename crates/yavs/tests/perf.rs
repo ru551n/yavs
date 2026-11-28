@@ -209,6 +209,14 @@ case!(
     &["--two-state", "--init-x=1"],
     [("two_lit_calls", Max(0)), ("two_lit_rec_mapped", Max(0))]
 );
+// A pure function scanning a constant table, called with six arguments in turn, stays a call the
+// memo of pure calls answers: inlined, its loop ran at every call (16695 ops).
+case!(
+    memo_scan,
+    "acc=34500",
+    &[],
+    [("opt_memo_kept", Min(1)), ("ops", Max(13000))]
+);
 // `--two-state`: the decoder's calls come from the memo of pure calls, which its two-state literal
 // maps no longer keep out.
 case!(

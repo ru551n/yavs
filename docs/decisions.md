@@ -18190,6 +18190,11 @@ neighbouring blocks had different address values and Cranelift's alias analysis 
   an `(others => '0')` of a run-time length is not mapped at all, and the native maps 64 elements at a time under
   `--init-x=0` or `1`. A part of a constant read by a run-time index with `--init-x` given keeps its call (its cache
   of 82cefca25 the fallback).
+- **A memoised function that loops stays a call** (2026-11-28, with A87): the inliner leaves a call of a pure function
+  the memo of pure calls answers and whose own body loops and calls (`Program::memo_keeps_call`). Inlined, every call
+  runs the loop: a trace's instruction decoder, a scan of a constant table, became small enough to inline once its
+  table reads lost their literal maps and cost two and a half times the run. A loop without calls (a count of ones)
+  stays inlined: kept out, it made more calls in the work-counter tests. Interpreter arms are left as they were.
 - **The comparison tools** (`tools/difftest` cycle tools) call their contracts `exact` (plain `--cycle`) and
   `two-state` (`--cycle --two-state`); the reviewed entries of the second start with `two-state contract:`.
 

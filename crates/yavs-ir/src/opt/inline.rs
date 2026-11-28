@@ -557,6 +557,15 @@ fn make(
             });
         }
     }
+    // The memo answers its repeated calls, which an inlined loop would run each time (an arm of
+    // the interpreter is left as it was).
+    if !arm && prog.memo_keeps_call(callee) {
+        MEMO_REFUSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(callee.0);
+        return None;
+    }
     Some(Forwarder {
         blocks: kept,
         operands,
@@ -1242,6 +1251,17 @@ fn ends_with_wait(prog: &crate::Program, f: &crate::Func) -> bool {
 }
 
 static WAIT_TRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEMO_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The callees `make` left calls for the memo (a work counter's, `memo_kept`).
+// ponytail: by function number, for every program a run makes; per program if one ever counts wrong.
+static MEMO_REFUSED: Mutex<FxSet<u32>> =
+    Mutex::new(FxSet::with_hasher(std::hash::BuildHasherDefault::new()));
+
+/// Call sites left calls because the memo answers the callee, which loops (`make`), counted
+/// each time a function is optimised.
+pub(super) fn memo_kept() -> u64 {
+    MEMO_KEPT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Procedures that may suspend optimised to find out whether they are forwarders (`make`).
 pub(super) fn wait_tries() -> u64 {
@@ -1799,6 +1819,9 @@ fn run_with(
             })
         };
         let Some(fw) = fw else {
+            if (MEMO_REFUSED.lock().unwrap_or_else(PoisonError::into_inner)).contains(&func.0) {
+                MEMO_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             continue;
         };
         // (A cold block calls the callee with `Call`: a protected method stays a call.)

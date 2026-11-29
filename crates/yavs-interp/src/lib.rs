@@ -636,16 +636,17 @@ pub enum Called {
     Fault,
 }
 
-/// The words of a [`TierState`] (the compiled tier keeps the identity of its object table, the
-/// epochs of both heaps and the tags of the process's objects there).
+/// The words of a [`TierState`] (the compiled tier keeps the epochs of both heaps and the keys of
+/// the process's objects in its object table there).
 pub const TIER_STATE_WORDS: usize = 4;
 
 /// What a tier keeps for one process between activations ([`Tier::run_cached`]).
 #[derive(Clone, Copy)]
 pub struct TierState {
-    /// Room for the tier's record, valid once `used`.
+    /// Room for the tier's record, valid while `table` names the tier's table.
     pub words: [u64; TIER_STATE_WORDS],
-    pub used: bool,
+    /// The identity of the tier's table the words are of; 0 (no table has it) until the tier writes them.
+    pub table: u32,
     /// The `Suspend` the activation stopped at when compiled code ended its wait on the kernel
     /// itself ([`TIER_ROOT_WAIT`]) and returned [`TIER_SUSPEND`]; [`NO_PC`] otherwise (the
     /// frames' pc is the `Suspend`'s).
@@ -659,7 +660,7 @@ impl Default for TierState {
     fn default() -> TierState {
         TierState {
             words: [0; TIER_STATE_WORDS],
-            used: false,
+            table: 0,
             at: NO_PC,
         }
     }

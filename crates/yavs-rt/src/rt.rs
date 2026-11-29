@@ -126,7 +126,7 @@ pub const KEEP: u32 = 1 << 31;
 pub struct Mem {
     pub fr: TierFrame,
     pub objs: [Obj; OBJS],
-    /// Per address space (bits 29 to 31 of the high half), a word (`key_word`): the tag of its
+    /// Per address space (bits 29 to 31 of the high half), a word (`base_word` of its tag, `odd` flipped): the tag of its
     /// objects in bits 32 and up (an entry's key is the high half of the object's addresses or-ed
     /// with it) and in the low half the entry offset, scaled by the entry size, its keys are moved
     /// by, so the objects of two instances of one process do not share entries (#679). Instance
@@ -140,7 +140,7 @@ pub struct Mem {
     /// The next tag to issue; at `TAG_END` the table is emptied and this `Mem` gets a new `id`
     /// (`wipe`), so no record of a process names a tag twice.
     next_tag: u64,
-    id: u64,
+    id: u32,
     /// The owner the machine's tags are for, and the epochs of the process heap and the shared
     /// heap its heap tag is for (`TierFrame::owner`, `heap_epoch`, `shared_epoch`): the next
     /// activation or call of that machine keeps them, dropping the objects the heaps changed since.
@@ -274,7 +274,7 @@ pub const OBJ_SHIFT: u32 = 6;
 const _: () = assert!(std::mem::size_of::<Obj>() == 1 << OBJ_SHIFT);
 
 /// Entries of `Mem::objs`, a power of two. ponytail: direct-mapped by the low bits of the
-/// object index xor its space (`key_word`: a private and a shared heap object of the same index
+/// object index xor its space (`odd`: a private and a shared heap object of the same index
 /// are two objects of one protected-type library function) xor the tag's offset (`mix`): two
 /// objects whose slots agree evict each other. 16 entries missed three heap objects in four on
 /// a test runner's queue code (95 million `Deref` callbacks in a 16 s run, 12 million at 256);
@@ -286,7 +286,7 @@ pub const OBJS: usize = 16384;
 /// Tags are issued below this: then the table starts again empty (`Mem::wipe`).
 const TAG_END: u64 = 1 << 31;
 
-/// A tag in the low half of a record word (`Mem::save_tag`).
+/// The low half of a word (a key word's entry offset, `Mem::slot`).
 const TAG_MASK: u64 = (1 << 32) - 1;
 
 /// The machine and heap tags of a `lean` activation in the check mode: never issued (tags stay
@@ -296,12 +296,13 @@ const POISON: u64 = TAG_MASK << 32;
 /// The check mode of `lean` activations is on.
 const LEAN_CHECK: bool = cfg!(any(debug_assertions, feature = "table-check"));
 
-/// A process's record (`TierState`): the `Mem` identity, the process heap's epoch, the heap tag and
-/// the machine tag of its objects in one word, the shared heap's epoch (`Mem::save_tag`).
+/// A process's record (`TierState`, `table` the `Mem` identity): the process heap's epoch, the
+/// machine's key word, the shared heap's epoch, the heap's key word (`Mem::save_tag`; key words as
+/// `base_word` makes them, so `begin` copies them without a mix).
 const _: () = assert!(yavs_interp::TIER_STATE_WORDS == 4);
 
 /// Identities of `Mem`s, so a record names the table its tag is from.
-static MEM_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static MEM_IDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// The entry offset (scaled by the entry size) the keys of tag `t` are moved by.
 #[inline(always)]
@@ -320,11 +321,18 @@ pub fn obj_at(hi: u64) -> usize {
     hi as usize & (OBJS - 1)
 }
 
-/// The word of `Mem::keys` of space `sp` at tag `t`: bit 3 of the index flipped for the odd spaces
-/// (a private and a shared heap object of one index, spaces 4 and 7, do not evict each other).
+/// The word of `Mem::keys` of an even space at tag `t` (an odd space's has `odd` flipped: bit 3 of
+/// the index, so a private and a shared heap object of one index, spaces 4 and 7, do not evict each
+/// other).
 #[inline(always)]
-fn key_word(sp: u8, t: u64) -> u64 {
-    t << 32 | (mix(t) ^ u64::from(sp & 1) << (3 + OBJ_SHIFT))
+fn base_word(t: u64) -> u64 {
+    t << 32 | mix(t)
+}
+
+/// What `base_word` flips for space `sp`.
+#[inline(always)]
+fn odd(sp: u8) -> u64 {
+    u64::from(sp & 1) << (3 + OBJ_SHIFT)
 }
 
 /// Where the words of the access values' tag bytes start in `Mem::keys`.
@@ -488,17 +496,23 @@ impl Mem {
         (o.hi == k).then_some(o)
     }
 
-    /// The tag of the objects of space `sp`.
+    /// The key word of space `sp` as `base_word` makes it.
     #[inline(always)]
-    fn tag(&self, sp: u8) -> u64 {
-        self.keys[sp as usize] >> 32
+    fn base(&self, sp: u8) -> u64 {
+        self.keys[sp as usize] ^ odd(sp)
     }
 
     /// Tag `t` for the objects of `spaces`.
     #[inline(always)]
     fn set(&mut self, spaces: &[u8], t: u64) {
+        self.set_base(spaces, base_word(t));
+    }
+
+    /// The key word `b` (`base_word`) for the objects of `spaces`.
+    #[inline(always)]
+    fn set_base(&mut self, spaces: &[u8], b: u64) {
         for &sp in spaces {
-            let w = key_word(sp, t);
+            let w = b ^ odd(sp);
             self.keys[sp as usize] = w;
             if let Some(b) = heap_byte(sp) {
                 self.keys[KEY_HANDLE + b] = w;
@@ -516,10 +530,10 @@ impl Mem {
         if (owner ^ self.rt_owner) >> yavs_interp::OWNER_RT_SHIFT != 0 {
             self.new_runtime();
         }
-        let rec = rec.filter(|st| st.used && st.words[0] == self.id);
+        let rec = rec.filter(|st| st.table == self.id);
         let same = owner == self.cur_owner;
         if let Some(st) = rec {
-            self.set(&MACHINE_SPACES, st.words[2] >> 32);
+            self.set_base(&MACHINE_SPACES, st.words[1]);
         } else if !same {
             let t = self.issue();
             self.set(&MACHINE_SPACES, t);
@@ -529,8 +543,8 @@ impl Mem {
         let stamps = self.fr.flags & yavs_interp::TIER_STAMPS != 0;
         let kept = !stamps
             && match rec {
-                Some(st) => self.keep_heap(st.words[2] & TAG_MASK, [st.words[1], st.words[3]]),
-                None => same && self.keep_heap(self.tag(space::HEAP), self.cur_epochs),
+                Some(st) => self.keep_heap(st.words[3], [st.words[0], st.words[2]]),
+                None => same && self.keep_heap(self.base(space::HEAP), self.cur_epochs),
             };
         if !kept {
             let t = self.issue();
@@ -539,14 +553,14 @@ impl Mem {
         (self.cur_owner, self.cur_epochs) = (owner, [epoch, self.fr.shared_epoch]);
     }
 
-    /// Heap tag `t`, whose objects were found at the heaps' epochs `from`, for the view's
-    /// epochs: the objects of the slots the heaps changed since are dropped (`drop_changed`);
-    /// `false` when more changed than their logs name (then nothing is kept).
+    /// The heap key word `b` (`base_word`), whose objects were found at the heaps' epochs `from`,
+    /// for the view's epochs: the objects of the slots the heaps changed since are dropped
+    /// (`drop_changed`); `false` when more changed than their logs name (then nothing is kept).
     #[inline(always)]
-    fn keep_heap(&mut self, t: u64, from: [u64; 2]) -> bool {
+    fn keep_heap(&mut self, b: u64, from: [u64; 2]) -> bool {
         let to = [self.fr.heap_epoch, self.fr.shared_epoch];
-        if self.tag(space::HEAP) != t {
-            self.set(&HEAP_SPACES, t);
+        if self.base(space::HEAP) != b {
+            self.set_base(&HEAP_SPACES, b);
         }
         // Word by word: the array compare went through the stack.
         from[0] == to[0] && from[1] == to[1] || self.drop_changed(from, to)
@@ -607,7 +621,9 @@ impl Mem {
     /// A new identity (records of processes name the old one) and a tag for every space, 1 to
     /// 4: no key of the table has tag 0 but the empty entries'.
     fn restart(&mut self) {
+        // A table issues 2^31 tags before it restarts: 2^32 identities do not run out.
         self.id = MEM_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(self.id, 0, "the object tables ran out of identities");
         self.transient = false;
         self.keys[KEY_HANDLE] = NO_HKEY;
         self.set(&[space::CONST], 1);
@@ -659,15 +675,13 @@ impl Mem {
     /// Keep the machine's tags in the process's record for its next activation.
     #[inline(always)]
     pub fn save_tag(&self, st: &mut yavs_interp::TierState) {
-        let t = |sp: u8| self.tag(sp);
-        // Tags are below `TAG_END`: the heap's and the machine's share a word.
         st.words = [
-            self.id,
             self.cur_epochs[0],
-            t(space::HEAP) | t(space::INST) << 32,
+            self.base(space::INST),
             self.cur_epochs[1],
+            self.base(space::HEAP),
         ];
-        st.used = true;
+        st.table = self.id;
         st.at = self.wait_at;
     }
 
@@ -5878,7 +5892,7 @@ mod tests {
         finish(&mut m, &mut r1);
         // A record of another table is no record here.
         activate(&mut m, rt(1, 2), 0, &mut r2);
-        r1.words[0] ^= 1 << 40;
+        r1.table ^= 1 << 20;
         activate(&mut m, rt(1, 1), 1, &mut r1);
         assert!(!entered(&m, space::INST, 3));
     }
@@ -6174,7 +6188,7 @@ mod tests {
     fn tier_run_keeps_the_machine_record() {
         let (mut a, mut b) = (Machine::new(1), Machine::new(2));
         a.run(0);
-        assert!(a.rec.used && a.rec.at == 7, "{:?}", a.rec.words);
+        assert!(a.rec.table != 0 && a.rec.at == 7, "{:?}", a.rec.words);
         assert_eq!(b.run(1), 0, "another machine's objects");
         b.run(0);
         assert_eq!(a.run(1), 3, "its own objects after another machine ran");

@@ -3443,6 +3443,9 @@ pub trait View {
     /// The tier's record of this process, which only an activation (`Tier::run_cached`) has;
     /// `None`: `enter_on` keeps a copy through `TierHost::tier_state` instead.
     fn record(&mut self) -> Option<*mut yavs_interp::TierState>;
+    /// The view is of a process's root frame, made by the interpreter (`view_hot`, `tier_view`):
+    /// frame index 0 and `max_depth` at most `TIER_MAX_DEPTH`, so `enter_on` tests neither.
+    const ROOT: bool = false;
 }
 
 impl View for dyn TierHost + '_ {
@@ -3463,6 +3466,7 @@ impl View for dyn TierHost + '_ {
 }
 
 impl View for yavs_interp::Host<'_, '_, '_> {
+    const ROOT: bool = true;
     #[inline(always)]
     fn make_view(&mut self, fr: &mut TierFrame) {
         if !self.view_activation(fr) {
@@ -3589,7 +3593,8 @@ pub fn enter_on<H: View + ?Sized, const LEAN: bool>(
         mem.begin(state.map(|p| unsafe { &*p }).or(copy.as_ref()));
     }
     // A frame index beyond the address format is the interpreter's error.
-    if mem.fr.nregs != nregs as u64 || mem.fr.frame >= 1 << 29 {
+    debug_assert!(!H::ROOT || mem.fr.frame == 0 && mem.fr.max_depth <= yavs_interp::TIER_MAX_DEPTH);
+    if mem.fr.nregs != nregs as u64 || !H::ROOT && mem.fr.frame >= 1 << 29 {
         return Ok(None);
     }
     if lean {
@@ -3610,7 +3615,11 @@ pub fn enter_on<H: View + ?Sized, const LEAN: bool>(
         mem.ntab = ntab;
         mem.stack_lo = env.stack_lo as u64;
         // The frames of native calls are at most `max_depth` deep: their slots are registered here.
-        let depth = mem.fr.max_depth.min(1 << 20) as usize;
+        let depth = if H::ROOT {
+            mem.fr.max_depth
+        } else {
+            mem.fr.max_depth.min(yavs_interp::TIER_MAX_DEPTH)
+        } as usize;
         mem.set_nslots(depth);
     }
     // SAFETY: `f` was generated for this function with `nregs` registers and only
@@ -3636,22 +3645,23 @@ pub fn enter_on<H: View + ?Sized, const LEAN: bool>(
             mem.save_tag(slot);
         }
     }
-    // Tested in place: a drop of the whole `Env` is a call on every activation.
-    if env.pending.is_some() {
-        env.pending = None;
+    // Tested in place, the three at once: a drop of the whole `Env` is a call on every activation.
+    if env.pending.is_some() | env.windows.is_some() | env.panic.is_some() {
+        return end_rare(env, next);
     }
-    if env.windows.is_some() {
-        env.windows = None;
-    }
-    let r = if env.panic.is_some() {
-        Err(env.panic.take())
-    } else {
-        Ok(next)
-    };
     std::mem::forget(env);
-    match r {
-        Ok(next) => Ok(Some(next)),
-        Err(p) => Err(p.expect("tested above")),
+    Ok(Some(next))
+}
+
+/// The end of `enter_on` when a callback left native frames, slots or a panic in `env`.
+#[cold]
+#[inline(never)]
+fn end_rare(mut env: Env<'_>, next: u32) -> Result<Option<u32>, Box<dyn Any + Send>> {
+    env.pending = None;
+    env.windows = None;
+    match env.panic.take() {
+        Some(p) => Err(p),
+        None => Ok(Some(next)),
     }
 }
 

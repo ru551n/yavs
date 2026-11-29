@@ -1251,10 +1251,6 @@ pub struct TierFrame {
     /// reaches a process's variable in the frame in place (`opt/proc_objects.rs`).
     pub root_slots: *mut u8,
     pub root_len: u64,
-    /// The coverage counters of this instance (`Inst::Cover`; `cov_len` of them, 8 bytes each),
-    /// null and 0 without coverage.
-    pub cov: *const u8,
-    pub cov_len: u64,
     /// The kernel's interrupt flag byte (`Ctx::interrupt_flags`; `NO_STOP` without a kernel):
     /// a process that never suspends polls `Interrupt::STOP` at its jumps back, as the interpreter does.
     pub stop: *const u8,
@@ -1678,8 +1674,6 @@ impl Default for TierFrame {
             heap_log: [std::ptr::null(); 2],
             owner: 0,
             flags: 0,
-            cov: std::ptr::null(),
-            cov_len: 0,
             stop: NO_STOP.as_ptr(),
             spin: NO_SPIN.as_ptr(),
             ret_bounds: std::ptr::null_mut(),

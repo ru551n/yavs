@@ -18280,3 +18280,9 @@ neighbouring blocks had different address values and Cranelift's alias analysis 
 - **Not done:** a handle table per heap (slot index straight from the handle, no tag) would need a bounds test and
   a selection of the private or shared table, about the same count, plus its own invalidation: not worth it.
   Cranelift does not fold these loads into the compares, nor emit `rorx`, so the copies of the access value stay.
+
+## The direct process entry, smaller (yavs-interp, yavs-rt, 2026-11-29, agent)
+
+Try-list item 3: the compiled activation (`rt::direct_entry`, inlined `Machine::run_direct`, `view_hot`, `rt::enter_on`, `Mem::begin`) was 322 to 333 instructions on `neorv32_single_cache`, `grlib_leon3mp` and `fletcher_bufferwriter_512` (forced `--tier=clift`, 3 000 activations from kernel cycle 100 000, exact). Steps in the order 1, 4, 5, 3, 2 of the plan, each measured alone and kept only when instructions drop and cycles stay within an A/A pair.
+
+- **Step 1: no view field nothing reads.** `TierFrame::cov` and `cov_len` had no reader since the LLVM tier went (the Cranelift tier steps `Cover`), so `view_hot` no longer tests for coverage counters: 4 fewer instructions per activation on all three. The other fields of the view are read by generated code (`MEM_*`) or by the entry and its callbacks (`regs`, `nregs`, `owner`, the epochs, `kctx`, `drivers`; `stack` and `heap_log` by the step callbacks and `drop_changed`, which would need the host threaded through `forget`), so they stay.

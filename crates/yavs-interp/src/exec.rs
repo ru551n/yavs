@@ -10331,7 +10331,6 @@ impl Machine {
         tf.stack = tf.regs;
         tf.max_depth = m.vc.max_depth;
         tf.owner = m.vc.owner;
-        m.tier_cov(tf);
         tf.stop = c.interrupt_flags();
         tf.spin = &raw mut m.spin;
         tf.ret_bounds = &raw mut m.ret_bounds;
@@ -10387,22 +10386,6 @@ impl Machine {
             || shared.is_some_and(Heap::reclaim_due)
     }
 
-    /// The coverage counters of this machine's instance in the view.
-    #[inline]
-    fn tier_cov(&self, tf: &mut crate::TierFrame) {
-        // Compiled `Inst::Cover` exists only with counters, so without them the view is not read.
-        if self.rt.cov.is_empty() {
-            return;
-        }
-        let cov = self
-            .rt
-            .cov
-            .get(self.inst.cov_base as usize..)
-            .unwrap_or(&[]);
-        tf.cov = cov.as_ptr().cast();
-        tf.cov_len = cov.len() as u64;
-    }
-
     /// The temporary area has room for a statement's small allocations when compiled code takes
     /// its view: the interpreter's fused ops (a waveform, a string) never grow it, so a
     /// capacity of 0 made every `Alloc` of compiled code a step, or the end of a native frame.
@@ -10442,13 +10425,6 @@ impl Machine {
         self.tier_heaps(tf);
         tf.flags = self.tier_flags();
         tf.owner = self.vc.owner;
-        let cov = self
-            .rt
-            .cov
-            .get(self.inst.cov_base as usize..)
-            .unwrap_or(&[]);
-        tf.cov = cov.as_ptr().cast();
-        tf.cov_len = cov.len() as u64;
         // (Not while a native window holds the root frame's slots elsewhere.)
         let root_native = self.nwin.is_some() && self.nwin_from == 0;
         tf.root_slots = self.root.as_mut_ptr();

@@ -394,13 +394,11 @@ pub const MEM_NTAB: u64 = std::mem::offset_of!(Mem, ntab) as u64;
 pub const MEM_STACK_LO: u64 = std::mem::offset_of!(Mem, stack_lo) as u64;
 pub const MEM_NSLOTS: u64 = std::mem::offset_of!(Mem, nslots) as u64;
 pub const MEM_FLAGS: u64 = std::mem::offset_of!(Mem, fr.flags) as u64;
-pub const MEM_COV: u64 = std::mem::offset_of!(Mem, fr.cov) as u64;
 
 pub const MEM_STOP: u64 = std::mem::offset_of!(Mem, fr.stop) as u64;
 pub const MEM_SPIN: u64 = std::mem::offset_of!(Mem, fr.spin) as u64;
 pub const MEM_RET_BOUNDS: u64 = std::mem::offset_of!(Mem, fr.ret_bounds) as u64;
 
-pub const MEM_COV_LEN: u64 = std::mem::offset_of!(Mem, fr.cov_len) as u64;
 pub const MEM_OBJS: u64 = std::mem::offset_of!(Mem, objs) as u64;
 pub const MEM_KEYS: u64 = std::mem::offset_of!(Mem, keys) as u64;
 

@@ -2365,7 +2365,9 @@ impl Worker {
         }
         if !self.waiting.is_empty() {
             let wait = std::mem::take(&mut self.waiting);
-            let (stay, free): (Vec<_>, Vec<_>) = wait.into_iter().partition(|&i| self.waits(i));
+            let (stay, free): (Vec<_>, Vec<_>) = wait
+                .into_iter()
+                .partition(|&i| self.waits(i) && !self.links_now(i));
             for &i in &stay {
                 self.note_unrepaid(i);
                 if self.lost_line(i) {
@@ -3255,6 +3257,24 @@ impl Worker {
     /// The time the earlier runs saw `id` interpreted while it stayed uncompiled (`carried`).
     fn carried_us(&self, id: FuncId) -> u64 {
         self.carried.get(&id).map_or(0, |c| c.0)
+    }
+
+    /// Whether the count asked for `id`, whose code the cache lists, is linked at once (`probe`): no
+    /// gate, hold, pacing or heat; a miss goes on as any asked function. Only once a run of the program
+    /// left a profile (`JUDGE_MIN_US` of work) or `link_early` holds: shorter tests lost by links that
+    /// never paid. Not a copy of a process nor a clocked process: those are linked as they are seen
+    /// (and a clocked one judged by a trial). (Copies before `is_rtl`, which optimises the process of
+    /// a copy.)
+    fn links_now(&self, id: FuncId) -> bool {
+        let k = id.0 as usize;
+        self.counted
+            && !self.probed[k]
+            && !self.done[k]
+            && !self.lost[k]
+            && self.generator.cache_enabled()
+            && (self.earlier.work.is_some() && self.cached(id) || self.link_early(id))
+            && self.prog.base_of(id) == id
+            && !self.is_rtl(id)
     }
 
     /// Whether `id` (interpreted, seen for `seen` microseconds) should be looked up in the
@@ -4729,15 +4749,24 @@ impl AutoTier {
                                     pending.asked.len()
                                 ));
                             }
-                            if paced {
+                            // What the count asked for and the cache lists is linked first, paced or
+                            // not (`links_now`).
+                            let link = pending
+                                .asked
+                                .iter()
+                                .position(|&id| w.links_now(id))
+                                .and_then(|k| pending.asked.remove(k));
+                            if paced && link.is_none() {
                                 break;
                             }
                             let over = std::cell::Cell::new(false);
-                            let probe = if pending.asked.is_empty() {
-                                pending.probes.pop()
-                            } else {
-                                None
-                            };
+                            let probe = link.or_else(|| {
+                                if pending.asked.is_empty() {
+                                    pending.probes.pop()
+                                } else {
+                                    None
+                                }
+                            });
                             let mut early = false;
                             let Some((ids, sampled)) = probe
                                 .map(|id| (vec![(id, Part::Both)], true))
@@ -4822,10 +4851,30 @@ impl AutoTier {
                                 break;
                             }
                             if let Some(id) = probe {
+                                if link.is_some() {
+                                    w.probed[id.0 as usize] = true;
+                                }
                                 let linked = w.probe(id);
                                 drop(held);
+                                if link.is_some() {
+                                    if let Some(tr) = &w.trace {
+                                        tr.line(format!("first link f{} hit {linked}", id.0));
+                                    }
+                                    if linked {
+                                        if let Some(f) = sh.finished.get(id.0 as usize) {
+                                            f.store(true, Ordering::Release);
+                                        }
+                                    } else {
+                                        // (A miss is asked for as before.)
+                                        pending.asked.push_front(id);
+                                    }
+                                }
+                                // (A first link is not tried: nothing was seen of it yet, and the
+                                // windows of a run with no looks held the compile thread for the run.)
                                 if linked {
                                     pending.cands.retain(|&c| c != id);
+                                }
+                                if linked && link.is_none() {
                                     sh.trial.store(true, Ordering::SeqCst);
                                     w.trial(id, &sh.halt);
                                     sh.trial.store(false, Ordering::SeqCst);

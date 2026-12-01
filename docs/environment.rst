@@ -402,7 +402,7 @@ Each one turns a fast path off or changes its threshold, to compare a run with a
      - ``1``
      - ``run``
    * - ``YAVS_AUTO_GATE``
-     - Work of the simulation threads before the count rule compiles anything or makes a copy of a process, in the sampler's microseconds of work (16 000 instructions each, CPU microseconds where the counters are refused).
+     - Work of the simulation threads before the count rule compiles anything or makes a copy of a process, in the sampler's microseconds of work (16 000 instructions each, CPU microseconds where the counters are refused). What the cache holds of a program whose last run left a run-to-run profile does not wait for it.
      - a number
      - ``160000``
      - ``run``

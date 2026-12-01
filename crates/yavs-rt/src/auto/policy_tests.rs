@@ -329,6 +329,50 @@ fn a_cached_function_waits_for_its_cache_price_only() {
     assert_eq!(w.floor(f), floor, "--tier-heat");
 }
 
+/// A stub whose compilation cache is on (what it lists is the test's `in_cache`).
+struct CachedStub;
+
+impl crate::Generator for CachedStub {
+    fn compile(
+        &mut self,
+        _: &yavs_ir::Program,
+        _: yavs_ir::FuncId,
+        _: &yavs_ir::Func,
+        _: Part,
+    ) -> Result<crate::native::Compiled, String> {
+        Err("stub".into())
+    }
+
+    fn cache_enabled(&self) -> bool {
+        true
+    }
+}
+
+/// What the count asks for and the cache lists is linked at once once a run of the program left a
+/// profile, or the gate rule lets the cache link early; once, and only what the list names.
+#[test]
+fn a_listed_function_links_when_asked_after_a_profiled_run() {
+    let (mut w, f) = worker(200);
+    let k = f.0 as usize;
+    w.generator = Box::new(CachedStub);
+    w.counted = true;
+    w.in_cache[k] = std::cell::OnceCell::from(true);
+    assert!(!w.links_now(f), "no profile: the gate decides");
+    w.earlier.long = true;
+    assert!(w.links_now(f), "the last run was long: `link_early`");
+    w.earlier.long = false;
+    w.earlier.work = Some(super::profile::JUDGE_MIN_US);
+    assert!(w.links_now(f), "the last run left a profile");
+    w.probed[k] = true;
+    assert!(!w.links_now(f), "looked up once");
+    w.probed[k] = false;
+    w.in_cache[k] = std::cell::OnceCell::from(false);
+    assert!(!w.links_now(f), "not listed");
+    w.in_cache[k] = std::cell::OnceCell::from(true);
+    w.counted = false;
+    assert!(!w.links_now(f), "no count rule");
+}
+
 /// What the profile of an earlier run calls hot is a candidate at its first look (#754), whatever
 /// the payback rule says yet, once; the longest seen last time is compiled first; a function a
 /// trial took back or that is compiled already is not.

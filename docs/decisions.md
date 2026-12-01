@@ -18346,3 +18346,30 @@ Try-list item 3: the compiled activation (`rt::direct_entry`, inlined `Machine::
   A closure around `assign_ref_planes` that the compiler left out of line cost GRLIB 0.7 percent: `flush_planes` uses
   `if let`.
 - **Not done:** a per-plan generated drive (straight-line code per plan in Cranelift): the work left is per leaf.
+
+## `--tier=auto`: what the count asks for and the cache lists is linked at once (yavs-rt `auto.rs` `Worker::links_now`, 2026-12-01, agent, landed under the standing rule A90)
+
+- **Why:** a warm run of a test linked what the cache held only after the count gate (160 ms of work, unless the last run
+  was long), the hold of a subprogram no compiled code calls, the pacing of `--tier-compile=wait` and the sampled heat of
+  `wants_probe`. A rerun of a verification-library test of a few hundred milliseconds spent much of its run interpreting
+  code the cache held, and how much depended on where the looks fell.
+- **Now:** once a run of the program left a profile (at least `profile::JUDGE_MIN_US` of work) or `link_early` holds, a
+  function the count asks for whose code the cache lists is looked up at once (`probe`, served before pacing, the gate,
+  the hold and heat); a hit links it with its tree as a sampled look-up does (small callees of a compute or native root
+  that miss are compiled, as there), a miss goes on as any asked function (looked up once: `probed`). A copy of a process
+  and a clocked process are left to their rules (and trial); a first link is not tried (no looks yet). A cold run, and a program without a profile, decide
+  as before: what a cold run compiles does not change.
+- **Tried:** the link at the first call (no profile condition): long tests gained the same, but tests of under about
+  0.6 G instructions lost 2 to 11 percent to links that never paid (the reason `link_early` reads the last run). A gate of
+  20 to 80 ms of work in the run instead of the profile: the gain went with it. Callees that miss left uncompiled (link
+  only): published native-frame code then left its frames for them on every call.
+- **Measured** (bench builds, all-thread user instructions, fresh caches per binary, `--tier=auto`): verification-library cells, 4 fresh
+  copies x 6 runs, median of the sixth run: request-reply 10 240 messages 0.53 of main (spread 2.10 to 2.50 G against
+  3.66 to 4.13), send-receive 0.74 to 0.86, queue 0.77, short cells level, cold runs level. The library's own suites
+  (1338 tests, 5 runs in a row, two pairs): 0.98 to 0.99 in total at the fifth run, tests of 1 G or more 0.955 to 0.96,
+  tests under 0.3 G 1.005 to 1.008, tests of 0.3 to 1 G 1.01 to 1.03 (tests that left a profile on their cold run and are
+  shorter warm; 15 pairs of base runs vary by 0.99 to 1.02 there). Larger designs warm level (0.993 to 1.000), the
+  start-up of a large SoC 0.99, forced `--tier=clift` identical. Outputs equal everywhere, also on warm runs that took
+  86 links.
+- **Not done:** decoding a stored function is still a byte-by-byte decode inside the code generator's own cache format, about
+  a tenth of a link.

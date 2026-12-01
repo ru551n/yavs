@@ -107,8 +107,8 @@ enum Run {
     Same(usize),
     /// A function of a shared body on the instance of table `t`, its sites from `sites`.
     Shared(SharedEntry, u32, u32),
-    /// Guard `g` of the next `n` steps, a run with checks or without.
-    Guard(usize, usize, bool),
+    /// Guard `g` of the next `n` steps: its function ([`Env::guard`]) says 1 to skip them.
+    Guard(usize, usize, Entry),
     /// The runs of words of [`Code::copies`] `c`, copied.
     Copy(usize),
 }
@@ -380,8 +380,9 @@ impl Code {
                     at += c;
                 }
             }
-            Run::Guard(g, n, checked) if guards => {
-                let skip = self.guard(img, g, checked);
+            Run::Guard(g, n, e) if guards => {
+                // SAFETY: the guard's words lie below `words` (checked in `finish`).
+                let skip = unsafe { e(img.as_mut_ptr()) } != 0;
                 if let Some(c) = &self.counts {
                     c[g][usize::from(skip)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -395,59 +396,6 @@ impl Code {
             Run::Guard(..) => {}
         }
         Ok(i + 1)
-    }
-
-    /// Whether guard `g`'s member may be skipped; if not, the inputs that changed are copied for
-    /// the next time. Its flag word: what the last run was (bits 0 and 1: none, without checks,
-    /// with), the span of inputs that differed last (bits 8 to 31, compared first), the runs in a
-    /// row it did not skip (bits 32 to 39) and, after [`GUARD_MISSES`] of them, the runs left
-    /// (bits 40 to 55) of [`GUARD_OFF`] it runs without a compare (an active member costs no
-    /// more than a few instructions a run).
-    #[inline(always)]
-    fn guard(&self, img: &mut [u64], g: usize, checked: bool) -> bool {
-        let gd = &self.guards[g];
-        let (flag, n) = (gd.flag as usize, gd.ins.len());
-        let f = img[flag];
-        let off = f >> 40 & 0xffff;
-        if off != 0 {
-            // Runs, and its copy is not valid after (state none).
-            img[flag] = (off - 1) << 40;
-            return false;
-        }
-        let need = if checked { 2 } else { 1 };
-        let (state, hint, misses) = (f & 3, (f >> 8 & 0xff_ffff) as usize, f >> 32 & 0xff);
-        // Spans compared equal need no copy; from the first that differs on, every one is copied.
-        let mut from = 0;
-        if state >= need {
-            loop {
-                if from == n {
-                    if misses != 0 {
-                        img[flag] = f & !(0xff << 32);
-                    }
-                    return true;
-                }
-                let j = wrap(hint + from, n);
-                let (w, c) = (gd.ins[j].0 as usize, gd.ins[j].1 as usize);
-                let at = gd.copy as usize + gd.at[j] as usize;
-                if !same(&img[w..w + c], &img[at..at + c]) {
-                    break;
-                }
-                from += 1;
-            }
-        }
-        if misses + 1 >= GUARD_MISSES {
-            img[flag] = GUARD_OFF << 40;
-            return false;
-        }
-        let first = if from < n { wrap(hint + from, n) } else { 0 };
-        for i in from..n {
-            let j = wrap(hint + i, n);
-            let (w, c) = (gd.ins[j].0 as usize, gd.ins[j].1 as usize);
-            let at = gd.copy as usize + gd.at[j] as usize;
-            copy_in(img, w, at, c);
-        }
-        img[flag] = need | (first as u64) << 8 | (misses + 1) << 32;
-        false
     }
 
     /// `YAVS_CYCLE_SKIP_CHECK=1`: steps of the settle skipped as outside what the wake's inputs
@@ -501,12 +449,6 @@ impl Code {
 /// Runs in a row a guard did not skip before it stops comparing for [`GUARD_OFF`] runs.
 const GUARD_MISSES: u64 = 16;
 const GUARD_OFF: u64 = 256;
-
-/// `i` taken back into `0 .. n` from below `2 * n` (no division).
-#[inline(always)]
-fn wrap(i: usize, n: usize) -> usize {
-    if i >= n { i - n } else { i }
-}
 
 /// `a == b` for slices of one length, a loop for a few words (no call of `memcmp`).
 #[inline(always)]
@@ -1509,6 +1451,9 @@ pub(crate) fn compile<'a>(
     let mut tables: Vec<Box<[usize]>> = Vec::new();
     let mut copies: Vec<Vec<(u32, u32, u32)>> = Vec::new();
     let mut runs: [Vec<Pend>; 4] = Default::default();
+    // The guards' functions: by guard and kind of run, and the guard of each.
+    let mut guard_fun: BTreeMap<(usize, bool), usize> = BTreeMap::new();
+    let mut guard_of: BTreeMap<usize, usize> = BTreeMap::new();
     let mut settle_units: Vec<Vec<u32>> = Vec::new();
     // The edge's parts of each variant: words and range.
     let mut parts_of: [Vec<(Vec<u32>, std::ops::Range<usize>)>; 2] = Default::default();
@@ -1545,7 +1490,7 @@ pub(crate) fn compile<'a>(
         // The edge's gates: each one's words and the first step after it.
         let mut gates: Vec<(&[u32], usize)> = vec![(&[], 0)];
         // The guards open: each one's place, what it is and the steps it still covers.
-        let mut open: Vec<(usize, usize, bool, usize)> = Vec::new();
+        let mut open: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (si, st) in steps.iter().enumerate() {
             let unit: Vec<u32> = match units.get(si) {
                 Some(&u) if f == 0 && u != u32::MAX => vec![u],
@@ -1598,6 +1543,20 @@ pub(crate) fn compile<'a>(
                     if *n == 0 || open.last().is_some_and(|o| o.3 < *n) {
                         return Err("a guard that does not nest in the one around it".into());
                     }
+                    if *g >= guards.len() {
+                        return Err("a step names a guard the region lacks".into());
+                    }
+                    // One function per guard and kind of run, its `checked` the kind.
+                    let k = *guard_fun.entry((*g, *checked)).or_insert_with(|| {
+                        funs.push((
+                            format!("guard{g}_{}", funs.len()),
+                            Vec::new(),
+                            *checked,
+                            None,
+                        ));
+                        guard_of.insert(funs.len() - 1, *g);
+                        funs.len() - 1
+                    });
                     flush(
                         &mut funs,
                         &mut cur,
@@ -1605,8 +1564,8 @@ pub(crate) fn compile<'a>(
                         &mut runs[f],
                         &mut eunits,
                     );
-                    open.push((runs[f].len(), *g, *checked, *n));
-                    runs[f].push(Pend::Guard(*g, 0, *checked));
+                    open.push((runs[f].len(), *g, k, *n));
+                    runs[f].push(Pend::Guard(*g, 0, k));
                     eunits.push(Vec::new());
                     continue;
                 }
@@ -1663,7 +1622,7 @@ pub(crate) fn compile<'a>(
             for o in &mut open {
                 o.3 -= 1;
             }
-            while let Some(&(at, g, checked, 0)) = open.last() {
+            while let Some(&(at, g, k, 0)) = open.last() {
                 flush(
                     &mut funs,
                     &mut cur,
@@ -1672,7 +1631,7 @@ pub(crate) fn compile<'a>(
                     &mut eunits,
                 );
                 let n = runs[f].len() - at - 1;
-                runs[f][at] = Pend::Guard(g, n, checked);
+                runs[f][at] = Pend::Guard(g, n, k);
                 // A guard is in the settle's units of what it covers.
                 let mut u: Vec<u32> = eunits[at + 1..].concat();
                 u.sort_unstable();
@@ -1810,6 +1769,9 @@ pub(crate) fn compile<'a>(
         }
         let fkeep = shape.map_or(keep, |k| &shapes[k].keep[..]);
         let key = store.as_ref().filter(|_| !disasm).and_then(|_| {
+            if let Some(&g) = guard_of.get(&k) {
+                return fun_key(&isa, &guard_head(&plan.guards[g], *checked), ops);
+            }
             let mut head = vec![
                 i64::from(shape.is_some()),
                 i64::from(checks && *checked),
@@ -1864,7 +1826,11 @@ pub(crate) fn compile<'a>(
         let k = *order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))?;
         if let Slot::Miss(id, _, sig, ..) = &slots[k] {
             let (_, ops, checked, shape) = &funs[k];
-            let _ = done[k].set(env.make(cx, sig.clone(), *id, ops, *checked, *shape));
+            let made = match guard_of.get(&k) {
+                Some(&g) => env.guard(cx, sig.clone(), *id, &plan.guards[g], *checked),
+                None => env.make(cx, sig.clone(), *id, ops, *checked, *shape),
+            };
+            let _ = done[k].set(made);
         }
         Some(())
     };
@@ -2148,6 +2114,18 @@ impl Env<'_> {
             g.b.finalize(self.isa.frontend_config());
             seen = (g.seen.into_inner(), g.used.get());
         }
+        self.code(ctx, id, seen, t)
+    }
+
+    /// The function built in `ctx` compiled, `seen` the `keep` bits and error and log words its
+    /// code depends on ([`entry`]).
+    fn code(
+        &self,
+        ctx: &mut cranelift_codegen::Context,
+        id: FuncId,
+        seen: (Words<bool>, u8),
+        t: std::time::Instant,
+    ) -> Result<Made, String> {
         ctx.set_disasm(self.disasm);
         let n_ir = ctx.func.dfg.num_insts();
         ctx.compile(self.isa, &mut Default::default())
@@ -2168,6 +2146,165 @@ impl Env<'_> {
             us: t.elapsed().as_micros(),
         })
     }
+
+    /// The function of guard `gd` ([`Run::Guard`]): 1 when the words its member reads are those
+    /// of its last run (a run with checks when `checked`), else 0 with them copied for the next
+    /// time. Its flag word: what the last run was (bits 0 and 1: none, without checks, with), the
+    /// runs in a row it did not skip (bits 32 to 39) and, after [`GUARD_MISSES`] of them, the runs
+    /// left (bits 40 to 55) of [`GUARD_OFF`] it runs without a compare (an active member costs no
+    /// more than a few instructions a run). Plain loads and stores: none of its words is in
+    /// registers across calls.
+    fn guard(
+        &self,
+        cx: &mut (cranelift_codegen::Context, FunctionBuilderContext),
+        sig: cranelift_codegen::ir::Signature,
+        id: FuncId,
+        gd: &Guard,
+        checked: bool,
+    ) -> Result<Made, String> {
+        let t = std::time::Instant::now();
+        let (ctx, fbc) = cx;
+        ctx.clear();
+        ctx.func.signature = sig;
+        let at = |w: u32, a: u32| {
+            i32::try_from((u64::from(w) + u64::from(a)) * 8)
+                .map_err(|_| "a guard's word is too far")
+        };
+        let mf = MemFlagsData::trusted();
+        let need = if checked { 2 } else { 1 };
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
+            let ret = |b: &mut FunctionBuilder<'_>, v: i64| {
+                let v = b.ins().iconst(I32, v);
+                b.ins().return_(&[v]);
+            };
+            let blk = b.create_block();
+            b.append_block_params_for_function_params(blk);
+            b.switch_to_block(blk);
+            let base = b.block_params(blk)[0];
+            let flag = at(gd.flag, 0)?;
+            let f = b.ins().load(I64, mf, base, flag);
+            let off = b.ins().ushr_imm_s(f, 40);
+            let off = b.ins().band_imm_s(off, 0xffff);
+            let (resting, live) = (b.create_block(), b.create_block());
+            b.ins().brif(off, resting, &[], live, &[]);
+            // Runs, and its copy is not valid after (state none).
+            b.switch_to_block(resting);
+            let v = b.ins().iadd_imm_s(off, -1);
+            let v = b.ins().ishl_imm_s(v, 40);
+            b.ins().store(mf, v, base, flag);
+            ret(&mut b, 0);
+            // Spans compared equal need no copy; from the first that differs on, every one is
+            // copied (`copy[j]` falls through to `copy[j + 1]`, `copy[n]` ends the run).
+            b.switch_to_block(live);
+            let n = gd.ins.len();
+            let copy: Vec<CBlock> = (0..=n).map(|_| b.create_block()).collect();
+            let state = b.ins().band_imm_s(f, 3);
+            let ok = b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, state, need);
+            let cmp = b.create_block();
+            b.ins().brif(ok, cmp, &[], copy[0], &[]);
+            b.switch_to_block(cmp);
+            for (j, (&(w, c), &a)) in gd.ins.iter().zip(&gd.at).enumerate() {
+                let (w, cp) = (at(w, 0)?, at(gd.copy, a)?);
+                let next = b.create_block();
+                if c <= UNROLL {
+                    let mut acc = None;
+                    for k in 0..c as i32 {
+                        let x = b.ins().load(I64, mf, base, w + 8 * k);
+                        let y = b.ins().load(I64, mf, base, cp + 8 * k);
+                        let d = b.ins().bxor(x, y);
+                        acc = Some(acc.map_or(d, |a| b.ins().bor(a, d)));
+                    }
+                    match acc {
+                        Some(d) => b.ins().brif(d, copy[j], &[], next, &[]),
+                        None => b.ins().jump(next, &[]),
+                    };
+                } else {
+                    let (head, more) = (b.create_block(), b.create_block());
+                    let i = b.append_block_param(head, I64);
+                    let zero = b.ins().iconst(I64, 0);
+                    b.ins().jump(head, &[zero.into()]);
+                    b.switch_to_block(head);
+                    let p = b.ins().iadd(base, i);
+                    let x = b.ins().load(I64, mf, p, w);
+                    let y = b.ins().load(I64, mf, p, cp);
+                    let d = b.ins().bxor(x, y);
+                    b.ins().brif(d, copy[j], &[], more, &[]);
+                    b.switch_to_block(more);
+                    let i2 = b.ins().iadd_imm_s(i, 8);
+                    let go = b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThan, i2, i64::from(c) * 8);
+                    b.ins().brif(go, head, &[i2.into()], next, &[]);
+                }
+                b.switch_to_block(next);
+            }
+            let v = b.ins().band_imm_s(f, !(0xff_i64 << 32));
+            b.ins().store(mf, v, base, flag);
+            ret(&mut b, 1);
+            for (j, (&(w, c), &a)) in gd.ins.iter().zip(&gd.at).enumerate() {
+                let (w, cp) = (at(w, 0)?, at(gd.copy, a)?);
+                b.switch_to_block(copy[j]);
+                if c <= UNROLL {
+                    for k in 0..c as i32 {
+                        let x = b.ins().load(I64, mf, base, w + 8 * k);
+                        b.ins().store(mf, x, base, cp + 8 * k);
+                    }
+                    b.ins().jump(copy[j + 1], &[]);
+                } else {
+                    let head = b.create_block();
+                    let i = b.append_block_param(head, I64);
+                    let zero = b.ins().iconst(I64, 0);
+                    b.ins().jump(head, &[zero.into()]);
+                    b.switch_to_block(head);
+                    let p = b.ins().iadd(base, i);
+                    let x = b.ins().load(I64, mf, p, w);
+                    b.ins().store(mf, x, p, cp);
+                    let i2 = b.ins().iadd_imm_s(i, 8);
+                    let go = b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThan, i2, i64::from(c) * 8);
+                    b.ins().brif(go, head, &[i2.into()], copy[j + 1], &[]);
+                }
+            }
+            // After `GUARD_MISSES` runs in a row it stops comparing (the copy made is not used).
+            b.switch_to_block(copy[n]);
+            let m = b.ins().ushr_imm_s(f, 32);
+            let m = b.ins().band_imm_s(m, 0xff);
+            let m = b.ins().iadd_imm_s(m, 1);
+            let rest =
+                b.ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, m, GUARD_MISSES as i64);
+            let resting = b.ins().iconst(I64, (GUARD_OFF << 40) as i64);
+            let v = b.ins().ishl_imm_s(m, 32);
+            let v = b.ins().bor_imm_s(v, need);
+            let v = b.ins().select(rest, resting, v);
+            b.ins().store(mf, v, base, flag);
+            ret(&mut b, 0);
+            b.seal_all_blocks();
+            b.finalize(self.isa.frontend_config());
+        }
+        self.code(ctx, id, (Words::default(), 0), t)
+    }
+}
+
+/// Words of a guard's input span compared and copied one by one; a longer span in a loop.
+const UNROLL: u32 = 16;
+
+/// The key head of guard `gd`'s function ([`fun_key`]): kind 2 (a shape's head starts with 0 or
+/// 1), the kind of run, and every word it addresses.
+fn guard_head(gd: &Guard, checked: bool) -> Vec<i64> {
+    let mut h = vec![2, i64::from(checked), i64::from(gd.flag)];
+    for (&(w, c), &a) in gd.ins.iter().zip(&gd.at) {
+        h.extend([
+            i64::from(w),
+            i64::from(c),
+            i64::from(gd.copy) + i64::from(a),
+        ]);
+    }
+    h
 }
 
 /// Declare function `f` of a plan (its symbol, whether it is a shape's body) in `module`.
@@ -2256,7 +2393,12 @@ fn finish(
                     Pend::Save(g) => Run::Save(g),
                     Pend::Same(g) => Run::Same(g),
                     Pend::Copy(c) if c < plan.copies.len() => Run::Copy(c),
-                    Pend::Guard(g, n, c) => Run::Guard(g, n, c),
+                    // SAFETY: a guard's function, `fn(ptr) -> u32` (`declare`).
+                    Pend::Guard(g, n, k) if !plan.funs[k].1 && g < plan.guards.len() => {
+                        Run::Guard(g, n, unsafe {
+                            std::mem::transmute::<*const u8, Entry>(fun(k)?)
+                        })
+                    }
                     _ => return Err("a step of another signature than its function".to_string()),
                 })
             })
@@ -2365,7 +2507,8 @@ enum Pend {
     Shared(usize, u32, u32),
     Save(usize),
     Same(usize),
-    Guard(usize, usize, bool),
+    /// Guard `g` of the next `n` steps, and its function.
+    Guard(usize, usize, usize),
     Copy(usize),
 }
 

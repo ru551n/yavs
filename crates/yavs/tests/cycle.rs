@@ -6486,6 +6486,53 @@ fn members_skipped_on_unchanged_inputs_give_the_same_result() {
     }
 }
 
+/// Guards over input spans of every length (`guardspan.vhd`): one span of W elements (the words
+/// compared one by one up to 16, in a loop above) and three spans apart; a bit of the first, a
+/// middle and the last word flipped and flipped back at the next edge, two spans changed at once
+/// and the later one changed back; a guard's pause after runs that did not skip, ended by a
+/// compare against a copy from before it. Against the normal mode, two-state and nine-valued,
+/// every step guarded: with every run compared with one of every step, and with nothing checked,
+/// so a wrong skip gives another result.
+#[test]
+fn guards_compare_every_word_of_every_span() {
+    let dir = tempdir("cycle-guardspan");
+    for w in [1u32, 63, 64, 65, 128, 1024, 1025, 2560] {
+        analyze(
+            &dir,
+            &format!("guardspan{w}.vhd"),
+            &with_width(include_str!("cycle/guardspan.vhd"), w),
+        );
+        for t in tiers() {
+            let (normal, _) = run(&dir, &t, "cycle_guardspan");
+            assert_eq!(normal.len(), 340, "{w} {t:?} {normal:?}");
+            for two in [true, false] {
+                for env in [&[][..], &[("YAVS_CYCLE_SKIP_CHECK", "")]] {
+                    let mut env = env.to_vec();
+                    env.push(("YAVS_CYCLE_STATS", "1"));
+                    let mode: &[&str] = if two {
+                        &["--cycle", "--two-state"]
+                    } else {
+                        &["--cycle"]
+                    };
+                    let (cycle, err) =
+                        run_vars(&dir, &[&t[..], mode].concat(), "cycle_guardspan", &env);
+                    assert_eq!(cycle, normal, "width {w} {t:?} {mode:?} {env:?}\n{err}");
+                    for name in ["pb", "ps", "pp", "pz"] {
+                        let (section, _) = row(&err, &format!("cycle_guardspan.{name}"));
+                        assert_eq!(section, "cycle-based:", "{name}\n{err}");
+                    }
+                    // The spans the guards compare: `big`'s words, and three for `ps`.
+                    if two {
+                        let span = format!("pb (1 spans, {} words)", w.div_ceil(64));
+                        assert!(err.contains(&span), "{span}\n{err}");
+                        assert!(err.contains("ps (3 spans, "), "{err}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The settle at an edge runs only what the clocked members of the classes that had one, and the
 /// inputs read, reach (`edgecone.vhd`): clocks with logic of their own, logic two clocks share,
 /// edges in one delta, a gated clock, a register that keeps its value, a memory written on one

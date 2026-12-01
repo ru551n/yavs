@@ -889,9 +889,11 @@ pub(crate) struct OutB {
     pub val: [u8; 8],
 }
 
-/// What a direct byte driver's assignments need of its `DriverInfo`, looked up once
+/// What a direct driver's assignments need of its `DriverInfo`, looked up once
 /// (`Ctx::direct_ref`): the facts are fixed when the simulation is built. For a plan bound to a
-/// process's drivers (a record scatter), so its leaves do not look them up per drive.
+/// process's drivers (a record scatter), so its leaves do not look them up per drive. `logic`:
+/// a direct logic driver (`assign_ref_code`, `assign_ref_planes`), else a direct byte driver
+/// (`assign_ref_bytes`).
 #[derive(Clone, Copy, Debug)]
 pub struct DirectRef {
     pid: ProcId,
@@ -900,6 +902,7 @@ pub struct DirectRef {
     local: u32,
     off: u32,
     len: u32,
+    logic: bool,
 }
 
 /// A process with more drivers than this keeps `ProcState::marks`.
@@ -2108,8 +2111,8 @@ impl Ctx<'_> {
         {
             return false;
         }
-        let w = &mut self.st.waveforms[info.local as usize];
-        if !w.idle() || !w.phantom.is_empty() {
+        if !self.st.calm(info.local as usize) {
+            let w = &self.st.waveforms[info.local as usize];
             let again = w.idle() && !info.direct && at == Some(self.sh.now);
             return again && self.skip_again(d, r, code_planes(code));
         }
@@ -2179,6 +2182,7 @@ impl Ctx<'_> {
         if !matches!(s.ty.elem, crate::value::Elem::Logic) {
             return false;
         }
+        let w = &mut self.st.waveforms[info.local as usize];
         // The signal's own code array is dense and hot: ask it first, the driver slot (one per
         // process, scattered in memory) only when the value would not change.
         if s.skip_ok && s.cur_code(r.offset as usize) == code && {
@@ -2226,29 +2230,36 @@ impl Ctx<'_> {
         {
             return false;
         }
-        if !self.st.calm(info.local as usize) || self.has_entries(info, 2) {
+        self.direct_code_entry(info.signal.0, info.slot, info.local, elem, code)
+    }
+
+    /// `assign_direct_code` past the driver's facts (direct, this process's, `elem` in it):
+    /// false, nothing done, when the driver is not idle or has vector entries of this run.
+    #[inline(always)]
+    fn direct_code_entry(&mut self, sig: u32, slot: u32, local: u32, elem: u32, code: u8) -> bool {
+        if !self.st.calm(local as usize) || self.has_entries_of(sig, slot, local, 2) {
             return false;
         }
-        let had = self.has_entries(info, 1);
+        let had = self.has_entries_of(sig, slot, local, 1);
         if !had
-            && self.st.same_wanted(info.local)
+            && self.st.same_wanted(local)
             && self.st.same_seen(
-                info.local,
-                self.sh.signals[info.signal.0 as usize].direct_same(info.slot, elem, code),
+                local,
+                self.sh.signals[sig as usize].direct_same(slot, elem, code),
             )
         {
             self.note_skipped();
             return true;
         }
-        if had && self.redrive_out(info.signal.0, info.slot, elem, code) {
+        if had && self.redrive_out(sig, slot, elem, code) {
             return true;
         }
-        self.mark_entries(info, 1);
+        self.mark_entries_of(local, 1);
         self.st.act |= ACT_ASSIGNED;
-        self.st.gate_off(info.local);
+        self.st.gate_off(local);
         self.st.out.push(Out {
-            sig: info.signal.0,
-            slot: info.slot,
+            sig,
+            slot,
             elem,
             code: u32::from(code),
         });
@@ -2623,18 +2634,56 @@ impl Ctx<'_> {
         taken
     }
 
-    /// The facts of direct byte driver `d` of this process, for `assign_ref_bytes`; `None` for
-    /// any other driver.
+    /// The facts of direct driver `d` of this process, for `assign_ref_bytes` (a byte driver)
+    /// or `assign_ref_code` and `assign_ref_planes` (a logic one); `None` for any other driver.
     pub fn direct_ref(&self, d: DriverId) -> Option<DirectRef> {
         let info = self.sh.drivers.get(d.0 as usize)?;
-        (info.bdirect && info.owner == self.pid).then_some(DirectRef {
+        ((info.bdirect || info.direct) && info.owner == self.pid).then_some(DirectRef {
             pid: self.pid,
             sig: info.signal.0,
             slot: info.slot,
             local: info.local,
             off: info.range.offset,
             len: info.range.len,
+            logic: info.direct,
         })
+    }
+
+    /// `assign_direct_code` of one element `elem` through the logic driver of `r`
+    /// (`direct_ref`): the same test and entry, the driver's facts not looked up. False, nothing
+    /// done, where `assign_code_now` must run.
+    #[inline(always)]
+    pub fn assign_ref_code(&mut self, r: &DirectRef, elem: u32, code: u8) -> bool {
+        r.logic
+            && r.pid == self.pid
+            && code < 9
+            && elem.wrapping_sub(r.off) < r.len
+            && self.direct_code_entry(r.sig, r.slot, r.local, elem, code)
+    }
+
+    /// `assign_planes_now` of `len` (1 to 64) elements from `elem` through the logic driver of
+    /// `r` (`direct_ref`), as its direct case: the same test and entries, the driver's facts not
+    /// looked up. False, nothing done, where `assign_planes_now` must run.
+    #[inline(always)]
+    pub fn assign_ref_planes(
+        &mut self,
+        r: &DirectRef,
+        elem: u32,
+        len: u32,
+        planes: [u64; 4],
+    ) -> bool {
+        if !r.logic
+            || r.pid != self.pid
+            || len == 0
+            || len > 64
+            || elem < r.off
+            || u64::from(elem) + u64::from(len) > u64::from(r.off) + u64::from(r.len)
+            || !self.st.calm(r.local as usize)
+        {
+            return false;
+        }
+        self.direct_planes_entry(r.sig, r.slot, r.local, elem, len, planes);
+        true
     }
 
     /// `assign_bytes_now` of one element `elem` through the driver of `r` (`direct_ref`) in one
@@ -2643,7 +2692,8 @@ impl Ctx<'_> {
     #[inline(always)]
     pub fn assign_ref_bytes(&mut self, r: &DirectRef, elem: u32, bytes: &[u8]) -> bool {
         let n = bytes.len();
-        if r.pid != self.pid
+        if r.logic
+            || r.pid != self.pid
             || n == 0
             || n > 8
             || elem.wrapping_sub(r.off) >= r.len
@@ -2914,8 +2964,8 @@ impl Ctx<'_> {
             return false;
         }
         let local = info.local as usize;
-        let w = &mut self.st.waveforms[local];
-        if !w.idle() || !w.phantom.is_empty() {
+        if !self.st.calm(local) {
+            let w = &self.st.waveforms[local];
             let again = w.idle() && !info.bdirect && at == Some(self.sh.now);
             return again && self.skip_again_bytes(d, r, bytes);
         }
@@ -2981,8 +3031,8 @@ impl Ctx<'_> {
         {
             return false;
         }
-        let w = &mut self.st.waveforms[info.local as usize];
-        if !w.idle() || !w.phantom.is_empty() {
+        if !self.st.calm(info.local as usize) {
+            let w = &self.st.waveforms[info.local as usize];
             let again = w.idle() && !info.direct && at == Some(self.sh.now);
             return again && self.skip_again(d, r, planes);
         }
@@ -3012,40 +3062,7 @@ impl Ctx<'_> {
             return true;
         }
         if info.direct {
-            let (sig, slot) = (info.signal.0, info.slot);
-            let planes = planes.map(|p| p & yavs_logic::wide::nmask(len as usize));
-            // One-element entries of the driver (the fields of a record before this one) are
-            // applied before the vector entries, which is the order they were made in.
-            // Nothing of this run on the driver and the signal and its driving value have the
-            // value: the commit would only set the elements pending (`direct_same_planes`).
-            let vec = self.has_entries(info, 2);
-            if !vec
-                && !self.has_entries(info, 1)
-                && self.st.same_wanted(info.local)
-                && self.st.same_seen(
-                    info.local,
-                    self.sh.signals[sig as usize].direct_same_planes(slot, r.offset, len, planes),
-                )
-            {
-                self.note_skipped();
-                return true;
-            }
-            if vec
-                && (self.redrive_outv(sig, slot, r.offset, len, planes)
-                    || self.extend_outv(sig, slot, r.offset, len, planes))
-            {
-                return true;
-            }
-            self.mark_entries(info, 2);
-            self.st.act |= ACT_ASSIGNED;
-            self.st.gate_off(info.local);
-            self.st.outv.push(OutV {
-                sig,
-                slot,
-                elem: r.offset,
-                len,
-                planes,
-            });
+            self.direct_planes_entry(info.signal.0, info.slot, info.local, r.offset, len, planes);
             return true;
         }
         let s = &self.sh.signals[info.signal.0 as usize];
@@ -3053,6 +3070,7 @@ impl Ctx<'_> {
         let (Buf::Planes { b: dv, .. }, Buf::Planes { b: cv, .. }) = (&ds.value, &s.cur) else {
             return false;
         };
+        let w = &mut self.st.waveforms[info.local as usize];
         let planes = planes.map(|p| p & yavs_logic::wide::nmask(len as usize));
         let rel = (r.offset - ds.range.offset) as usize;
         let n = len as usize;
@@ -3313,26 +3331,85 @@ impl Ctx<'_> {
             .is_some_and(|&x| x >> 2 == m.epoch && x & 3 != 0)
     }
 
+    /// The zero-delay vector entry of `len` (1 to 64) elements from `elem` of the idle direct
+    /// driver in `slot` of `sig` (`local` in this process), as `assign_planes_fast` makes it.
+    #[inline(always)]
+    fn direct_planes_entry(
+        &mut self,
+        sig: u32,
+        slot: u32,
+        local: u32,
+        elem: u32,
+        len: u32,
+        planes: [u64; 4],
+    ) {
+        let planes = planes.map(|p| p & yavs_logic::wide::nmask(len as usize));
+        // One-element entries of the driver (the fields of a record before this one) are
+        // applied before the vector entries, which is the order they were made in.
+        // Nothing of this run on the driver and the signal and its driving value have the
+        // value: the commit would only set the elements pending (`direct_same_planes`).
+        let vec = self.has_entries_of(sig, slot, local, 2);
+        if !vec
+            && !self.has_entries_of(sig, slot, local, 1)
+            && self.st.same_wanted(local)
+            && self.st.same_seen(
+                local,
+                self.sh.signals[sig as usize].direct_same_planes(slot, elem, len, planes),
+            )
+        {
+            self.note_skipped();
+            return;
+        }
+        if vec
+            && (self.redrive_outv(sig, slot, elem, len, planes)
+                || self.extend_outv(sig, slot, elem, len, planes))
+        {
+            return;
+        }
+        self.mark_entries_of(local, 2);
+        self.st.act |= ACT_ASSIGNED;
+        self.st.gate_off(local);
+        self.st.outv.push(OutV {
+            sig,
+            slot,
+            elem,
+            len,
+            planes,
+        });
+    }
+
     /// Driver `local` has `kind` (1 `out`, 2 `outv`, 3 `outb`) entries in this run.
     #[inline(always)]
     fn has_entries(&self, info: &DriverInfo, kind: u64) -> bool {
+        self.has_entries_of(info.signal.0, info.slot, info.local, kind)
+    }
+
+    /// `has_entries` of the driver in `slot` of `sig`, `local` in this process.
+    #[inline(always)]
+    fn has_entries_of(&self, sig: u32, slot: u32, local: u32, kind: u64) -> bool {
         let Some(m) = &self.st.marks else {
-            let key = (info.signal.0, info.slot);
+            let key = (sig, slot);
             return match kind {
                 1 => self.st.out.iter().any(|o| (o.sig, o.slot) == key),
                 2 => self.st.outv.iter().any(|o| (o.sig, o.slot) == key),
                 _ => self.st.outb.iter().any(|o| (o.sig, o.slot) == key),
             };
         };
-        m.d.get(info.local as usize) == Some(&(m.epoch << 2 | kind))
+        m.d.get(local as usize) == Some(&(m.epoch << 2 | kind))
     }
 
     /// Driver `local` has `kind` entries now.
     #[inline(always)]
     fn mark_entries(&mut self, info: &DriverInfo, kind: u64) {
+        self.mark_entries_of(info.local, kind);
+    }
+
+    /// `mark_entries` of driver `local`.
+    #[inline(always)]
+    fn mark_entries_of(&mut self, local: u32, kind: u64) {
         if let Some(m) = &mut self.st.marks {
             let v = m.epoch << 2 | kind;
-            if let Some(x) = m.d.get_mut(info.local as usize) {
+            if let Some(x) = m.d.get_mut(local as usize) {
                 *x = v;
             }
         }

@@ -203,7 +203,10 @@ fn read_whole(
 pub struct DirectScatter {
     plan: Arc<Plan>,
     items: Box<[Item]>,
+    /// `Bound::runs` for the driver slots from `base`: a plane-word run drives one kernel driver
+    /// (`one_driver`), so `scatter_run` need not look.
     runs: Box<[Grp]>,
+    base: u32,
     refs: Box<[Option<yavs_kernel::DirectRef>]>,
     /// The compare of [`compared_scatter`], when made for a plan with an image.
     cmp: Option<RunCmp>,
@@ -262,12 +265,15 @@ pub fn compared_scatter(
     };
     let when = (yavs_kernel::Time::ZERO, true, mode);
     let (mut spared, mut run) = (0, None);
+    if driver != d.base {
+        return Ok(None);
+    }
     for (ri, g) in d.runs.iter().enumerate() {
         if rc.run_same(ri, data, im) {
             c.gate_skipped();
             spared += g.n;
         } else if let Err(e) =
-            scatter_run(c, &d.plan, &d.items, g, ds, data, &d.refs, &mut run, when)
+            scatter_run::<true>(c, &d.plan, &d.items, g, ds, data, &d.refs, &mut run, when)
         {
             failed(e);
             return Ok(None);
@@ -300,7 +306,7 @@ pub fn direct_scatter(
     let Some(ds) = drivers.get(driver as usize..driver as usize + d.plan.leaves.len()) else {
         return false;
     };
-    if d.plan.size != data.len() as u64 {
+    if d.plan.size != data.len() as u64 || driver != d.base {
         return false;
     }
     let mode = if inertial {
@@ -311,7 +317,9 @@ pub fn direct_scatter(
     let when = (yavs_kernel::Time::ZERO, true, mode);
     let mut run = None;
     for g in &*d.runs {
-        if let Err(e) = scatter_run(c, &d.plan, &d.items, g, ds, data, &d.refs, &mut run, when) {
+        if let Err(e) =
+            scatter_run::<true>(c, &d.plan, &d.items, g, ds, data, &d.refs, &mut run, when)
+        {
             return failed(e);
         }
     }
@@ -338,7 +346,7 @@ pub(crate) struct Bound {
     reads: Box<[Grp]>,
     runs: Box<[Grp]>,
     /// The first driver slot of the first scatter through the plan and, per leaf, the kernel's
-    /// facts of its driver when it is a direct byte driver (`Ctx::direct_ref`): they do not
+    /// facts of its driver when it is a direct driver (`Ctx::direct_ref`): they do not
     /// change. A scatter from other driver slots looks them up each time.
     refs: std::cell::OnceCell<(u32, Box<[Option<yavs_kernel::DirectRef>]>)>,
     img: Img,
@@ -417,9 +425,21 @@ trait Runs {
         !rs.is_empty()
             && rs.iter().all(|&(o, n)| {
                 let (o, n) = (o as usize, n as usize);
-                data[o..o + n] == im[o..o + n]
+                same_bytes(&data[o..o + n], &im[o..o + n])
             })
     }
+}
+
+/// `a == b` of two slices of one length, words compared in registers up to 64 bytes (a run's
+/// ranges are short: a library `memcmp` call cost more than the compare).
+#[inline(always)]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() > 64 {
+        return a == b;
+    }
+    let (wa, ra) = a.as_chunks::<8>();
+    let (wb, rb) = b.as_chunks::<8>();
+    wa.iter().zip(wb).all(|(x, y)| x == y) && ra.iter().zip(rb).all(|(x, y)| x == y)
 }
 
 impl Runs for CmpReady {
@@ -922,6 +942,8 @@ struct Run {
     id: yavs_kernel::DriverId,
     r: Range,
     p: [u64; 4],
+    /// The driver's facts, when it is direct (`Ctx::direct_ref`).
+    dref: Option<yavs_kernel::DirectRef>,
 }
 
 /// The delay of a scatter, whether it is none (`now`), and the delay mode.
@@ -930,13 +952,14 @@ type When = (yavs_kernel::Time, bool, yavs_kernel::DelayMode);
 /// Assign the run `run` makes, if there is one.
 #[inline(always)]
 fn flush_run(c: &mut Ctx<'_>, run: &mut Option<Run>, when: When) -> R<()> {
-    let Some(Run { id, r, p }) = run.take() else {
+    let Some(Run { id, r, p, dref }) = run.take() else {
         return Ok(());
     };
-    flush_planes(c, id, r, p, when)
+    flush_planes(c, id, r, p, when, dref.as_ref())
 }
 
-/// Assign planes `p` to elements `r` (at most 64) of driver `id`.
+/// Assign planes `p` to elements `r` (at most 64) of driver `id`, whose facts are `dref` when
+/// it is direct.
 #[inline(always)]
 fn flush_planes(
     c: &mut Ctx<'_>,
@@ -944,16 +967,32 @@ fn flush_planes(
     r: Range,
     p: [u64; 4],
     (t, now, mode): When,
+    dref: Option<&yavs_kernel::DirectRef>,
 ) -> R<()> {
     if r.len == 1 {
         let code = (0..4).fold(0u8, |a, i| a | ((p[i] & 1) as u8) << i);
-        if now && c.assign_code_now(id, r, code) {
+        // (`if let`, not a closure: an outlined closure cost a call per run.)
+        let by_ref = if let Some(x) = dref
+            && now
+        {
+            c.assign_ref_code(x, r.offset, code)
+        } else {
+            false
+        };
+        if by_ref || (now && c.assign_code_now(id, r, code)) {
             return Ok(());
         }
         c.assign_code(id, Some(r), t, code, mode)?;
         return Ok(());
     }
-    if now && c.assign_planes_now(id, Some(r), p) {
+    let by_ref = if let Some(x) = dref
+        && now
+    {
+        c.assign_ref_planes(x, r.offset, r.len, p)
+    } else {
+        false
+    };
+    if by_ref || (now && c.assign_planes_now(id, Some(r), p)) {
         return Ok(());
     }
     let mut b = [0u8; 32];
@@ -990,6 +1029,7 @@ fn write_leaf(
                 id: d,
                 r: Range::new(r.offset, 0),
                 p: [0; 4],
+                dref: dref.copied(),
             });
         }
         let Some(q) = run.as_mut() else {
@@ -1022,10 +1062,11 @@ fn write_leaf(
     Ok(())
 }
 
-/// Run `g` of a whole value `data`, driven through driver slots `ds`.
+/// Run `g` of a whole value `data`, driven through driver slots `ds`; `ONE`: a plane-word run is
+/// known to drive one kernel driver (`one_driver`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn scatter_run(
+fn scatter_run<const ONE: bool>(
     c: &mut Ctx<'_>,
     plan: &Plan,
     items: &[Item],
@@ -1039,7 +1080,7 @@ fn scatter_run(
     let ts = &items[g.first as usize..][..g.n as usize];
     let id = ds[ts[0].leaf as usize].id;
     // One run of one driver: its planes built in registers, one assignment.
-    if g.word != NO_WORD && ts.iter().all(|t| ds[t.leaf as usize].id == id) {
+    if g.word != NO_WORD && (ONE || ts.iter().all(|t| ds[t.leaf as usize].id == id)) {
         flush_run(c, run, when)?;
         let (mut p, mut at) = ([0u64; 4], 0);
         for t in ts {
@@ -1052,7 +1093,8 @@ fn scatter_run(
             }
             at += t.len;
         }
-        return flush_planes(c, id, Range::new(ts[0].k, at), p, when);
+        let dref = refs.get(ts[0].leaf as usize).and_then(Option::as_ref);
+        return flush_planes(c, id, Range::new(ts[0].k, at), p, when, dref);
     }
     for t in ts {
         let l = &plan.leaves[t.leaf as usize];
@@ -1065,6 +1107,28 @@ fn scatter_run(
         write_leaf(c, d, l, Range::new(t.k, l.len), v, run, when, dref)?;
     }
     Ok(())
+}
+
+/// `b.runs` for the driver slots from `base` of `drivers`, a plane-word run of more than one
+/// kernel driver made a run of single leaves (as `scatter_run` drives it): what
+/// `scatter_run::<true>` takes. Every run single when the slots are not there.
+fn one_driver(
+    (plan, items, runs): (&Plan, &[Item], &[Grp]),
+    drivers: &[crate::ProcDriver],
+    base: u32,
+) -> Box<[Grp]> {
+    let ds = drivers.get(base as usize..base as usize + plan.leaves.len());
+    let mut runs: Box<[Grp]> = runs.into();
+    for g in &mut runs {
+        let ts = &items[g.first as usize..][..g.n as usize];
+        if !ds.is_some_and(|ds| {
+            ts.iter()
+                .all(|t| ds[t.leaf as usize].id == ds[ts[0].leaf as usize].id)
+        }) {
+            g.word = NO_WORD;
+        }
+    }
+    runs
 }
 
 /// A whole zero-delay scatter against its image `im`: the leaves spared. Out of line, so that a
@@ -1094,7 +1158,7 @@ fn scatter_compared(
             c.gate_skipped();
             spared += g.n;
         } else {
-            scatter_run(c, &b.plan, &b.items, g, ds, data, refs, &mut run, when)?;
+            scatter_run::<false>(c, &b.plan, &b.items, g, ds, data, refs, &mut run, when)?;
         }
     }
     flush_run(c, &mut run, when)?;
@@ -1185,7 +1249,8 @@ impl Machine {
             Box::new(DirectScatter {
                 plan: b.plan.clone(),
                 items: b.items.clone(),
-                runs: b.runs.clone(),
+                runs: one_driver((&b.plan, &b.items, &b.runs), &self.drivers, driver),
+                base: driver,
                 refs: b.refs.get().map_or(Box::default(), |(_, r)| r.clone()),
                 cmp: Some(RunCmp {
                     ranges: r.ranges.clone(),
@@ -1242,7 +1307,8 @@ impl Machine {
             Box::new(DirectScatter {
                 plan: b.plan.clone(),
                 items: b.items.clone(),
-                runs: b.runs.clone(),
+                runs: one_driver((&b.plan, &b.items, &b.runs), &self.drivers, driver),
+                base: driver,
                 refs,
                 cmp: None,
             })
@@ -1946,7 +2012,7 @@ impl Machine {
                 spared = scatter_compared(b, r, im, c, ds, data, refs, when)?;
             } else {
                 for g in &*b.runs {
-                    scatter_run(c, plan, &b.items, g, ds, data, refs, &mut run, when)?;
+                    scatter_run::<false>(c, plan, &b.items, g, ds, data, refs, &mut run, when)?;
                 }
             }
             if let Cmp::Ready(r) = &mut b.cmp {

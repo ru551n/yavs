@@ -18313,3 +18313,36 @@ Try-list item 3: the compiled activation (`rt::direct_entry`, inlined `Machine::
   1.00 forced compiled and within the policy's band under `--tier=auto`.
 - **Not done:** `native_set` itself still runs per root (the call scan and the fixpoint over the closure), and a link
   still optimises the functions it reaches (`Program::optimized`) before the cache answers.
+
+## Record drives: driver facts once per plan (yavs-interp `gather.rs`, yavs-kernel `process.rs`, 2026-12-01, agent)
+
+- **Why:** a whole or part record drive (`direct_scatter`, `compared_scatter`, `direct_part`, the host's scatter) asked the
+  same questions of every run of leaves at every drive: whether the run's leaves share one kernel driver (a scan of the
+  run), the driver's facts (`DriverInfo`: owner, direct, range, delay mode), and whether its waveform is idle (a load
+  of the waveform even when no waveform of the process was ever used). A run compare with the image called `memcmp` for a
+  few bytes. A line profile put these at about a quarter of the scatter time on Microwatt; the rest is building the
+  planes and the kernel's unchanged-value test.
+- **Now:** (1) a `DirectScatter` keeps the runs of its plan for its first driver slots with the one-driver fact worked
+  out (`one_driver`: a plane-word run of more than one kernel driver is driven leaf by leaf, as `scatter_run` did on
+  finding it), so `scatter_run::<true>` does not look; a scatter through other slots takes the host. (2)
+  `Ctx::direct_ref` also gives the facts of a direct logic driver (`DirectRef::logic`), kept per leaf as for byte
+  drivers; a run carries them (`Run::dref`) and drives through `Ctx::assign_ref_code` / `assign_ref_planes`, which make
+  the entries of `assign_direct_code` / `assign_planes_fast` (the bodies are shared: `direct_code_entry`,
+  `direct_planes_entry`) without the lookup. (3) `assign_code_fast`, `assign_planes_fast` and `assign_bytes_fast` ask
+  `ProcState::calm` (no load while `waved` is false; `waved` is never cleared) before the waveform. (4) The run compare
+  compares words in registers up to 64 bytes (`same_bytes`).
+- **Exact:** the same entries, skips and counters as before on every design measured (kernel counters equal). A
+  `DirectRef` of a driver that is not direct is never made, and a logic one is refused by the byte path (and the other
+  way round), so a wrong reference needs both guards to fail. `record_compare.rs`
+  `record_drives_through_driver_facts_keep_their_semantics` checks a self-checking design (split drivers in one run,
+  two drives of one record in a run, a field after the whole, a pending delayed drive deleted by a zero-delay one,
+  `'transaction`, resolved fields with two sources, a resolution function of the design, an `out` port in front of an
+  actual with another source, force and release, parts, waves); mutants of the `calm` tests, the entry tests, the
+  one-driver runs, the word compare and the reference guards fail it.
+- **Measured** (instructions, against b913fc6ba, warm): forced compiled Microwatt -1.2 percent, NEORV32 -1.4,
+  GRLIB -0.75, the writer and VUnit cells within 0.25; `--tier=auto` Microwatt -0.6 to -1, NEORV32 -0.7, the rest flat;
+  `--cycle` and `--cycle --two-state` Microwatt -0.4 to -0.8, NEORV32 flat; the interpreter on the head-to-head designs
+  0 to -3. Far below the 3.5 to 8 percent the three functions take: the planes and the unchanged-value test are the work.
+  A closure around `assign_ref_planes` that the compiler left out of line cost GRLIB 0.7 percent: `flush_planes` uses
+  `if let`.
+- **Not done:** a per-plan generated drive (straight-line code per plan in Cranelift): the work left is per leaf.

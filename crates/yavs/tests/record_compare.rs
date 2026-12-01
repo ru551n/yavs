@@ -1037,3 +1037,377 @@ fn compiled_parts_drive_with_no_host() {
         );
     }
 }
+
+/// Record drives through the facts of direct drivers looked up once per plan (`Ctx::direct_ref`,
+/// `assign_ref_code`, `assign_ref_planes`) and runs known to drive one driver (`one_driver`): a
+/// field driven before the whole, two whole drives in one run, a field and a record field after the
+/// whole, a pending delayed drive the next one deletes, `'transaction` of a field, resolved fields
+/// with two sources (`std_logic`'s and a function of the design's), a record that changes in every run, an element of an array of records, an
+/// `inout` record formal whose leaves keep drivers of their own (one run, several drivers), an
+/// `out` formal in front of an actual with another source, a forced and released field, records of
+/// one logic leaf; waves too. The design
+/// checks every value itself and counts events and transactions; the counts of the kernel are the
+/// interpreter's in compiled code, checked and at 4 threads.
+#[cfg(feature = "clift")]
+#[test]
+fn record_drives_through_driver_facts_keep_their_semantics() {
+    let d = inline_design("record_leaf", RECORD_LEAF, "record_leaf");
+    let interp = counted(&d, &[], &["--tier=interp", "--no-cache"]);
+    assert_eq!(interp.0, Some(0), "{}{}", interp.1, interp.2);
+    assert!(
+        interp.1.contains("r2 events 599 r5.a transactions 2400")
+            && interp.1.contains("done, r2 changes 599"),
+        "{}",
+        interp.1
+    );
+    let mut par = FORCED.to_vec();
+    par.extend(["--threads=4", "--shuffle=3"]);
+    let auto = ["--tier=auto", "--no-cache"];
+    for (what, env, args) in [
+        ("clift", &[][..], FORCED),
+        ("checked", CHECK, FORCED),
+        ("4 threads", &[][..], &par[..]),
+        ("auto", &[][..], &auto[..]),
+    ] {
+        let r = counted(&d, env, args);
+        assert_eq!((&interp.0, &interp.1), (&r.0, &r.1), "{what}: {}", r.2);
+        for name in [
+            "cycles",
+            "events",
+            "direct_codes",
+            "direct_planes",
+            "general_assigns",
+        ] {
+            assert_eq!(
+                counter(&interp.2, name),
+                counter(&r.2, name),
+                "{name}: the interpreter against {what}"
+            );
+        }
+    }
+    let on = counted(&d, &[], FORCED);
+    let compared = counter(&on.2, "scatters_compared");
+    assert!(compared > 1000, "{}", on.2);
+    assert!(counter(&on.2, "part_scatters") > 1000, "{}", on.2);
+    if cfg!(debug_assertions) {
+        assert!(counter(&on.2, "cb_record") > 1000, "{}", on.2);
+        // Every miss of compiled code's compare was driven with no host.
+        let cmp = counter(&on.2, "cb_record_cmp");
+        assert!(compared >= cmp, "{compared} of {cmp} compared with no host");
+    }
+    let waves = |tier: &str| {
+        let f = d.dir.join(format!("{}.fst", &tier[7..]));
+        let wave = format!("--wave={}", f.display());
+        let r = counted(&d, &[], &[tier, "--no-cache", &wave]);
+        assert_eq!(r.0, Some(0), "{tier}: {}", r.2);
+        std::fs::read(&f).unwrap()
+    };
+    let one = waves("--tier=interp");
+    assert!(one.len() > 1000);
+    assert!(waves("--tier=clift") == one, "waves differ");
+}
+
+#[cfg(feature = "clift")]
+const RECORD_LEAF: &str = r#"
+library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
+package record_leaf_pkg is
+  type rec is record
+    a, b, c : std_logic;
+    v : std_logic_vector(5 downto 0);
+    n : integer;
+  end record;
+  type rrec is record
+    a, b, c : std_logic;
+    v : std_logic_vector(5 downto 0);
+  end record;
+  type srec is record
+    n : integer;
+    a : std_logic;
+    m : integer;
+  end record;
+  type one is record
+    x : std_logic;
+  end record;
+  type nrec is record
+    a, b : std_logic;
+    s : one;
+  end record;
+  type recs is array (0 to 3) of rec;
+  function wor(v : std_ulogic_vector) return std_ulogic;
+  subtype wlogic is wor std_ulogic;
+  type wrec is record
+    a, b : wlogic;
+  end record;
+  function mk(i : natural) return rec;
+  function slow(i : natural) return rec;
+  function slow2(i : natural) return rrec;
+  function smk(i : natural) return srec;
+  function nmk(i : natural) return nrec;
+end;
+package body record_leaf_pkg is
+  function wor(v : std_ulogic_vector) return std_ulogic is
+    variable r : std_ulogic := '0';
+  begin
+    for i in v'range loop
+      if v(i) = '1' then r := '1'; end if;
+    end loop;
+    return r;
+  end;
+  function mk(i : natural) return rec is
+    constant u : unsigned(8 downto 0) := to_unsigned(i mod 512, 9);
+  begin
+    return (a => u(0), b => u(1), c => u(2), v => std_logic_vector(u(8 downto 3)), n => i mod 5);
+  end;
+  -- Some leaves change every fourth cycle, the rest hold: skips and drives mixed.
+  function slow(i : natural) return rec is
+  begin
+    return mk((i / 4) * 3 + (i / 8) mod 2);
+  end;
+  function slow2(i : natural) return rrec is
+    constant x : rec := slow(i);
+  begin
+    return (a => x.a, b => x.b, c => x.c, v => x.v);
+  end;
+  function smk(i : natural) return srec is
+    constant x : rec := mk(i);
+  begin
+    return (n => x.n, a => x.b, m => i mod 3);
+  end;
+  function nmk(i : natural) return nrec is
+    constant x : rec := mk(i);
+  begin
+    return (a => x.a, b => x.b, s => (x => x.c));
+  end;
+end;
+
+library ieee; use ieee.std_logic_1164.all;
+use work.record_leaf_pkg.all;
+-- An inout record formal with a default of its own, collapsed into its actual: each leaf keeps
+-- a driver of its own, so one run of the whole drive has several drivers.
+entity record_leaf_child is
+  port (
+    clk : in std_logic;
+    cnt : in natural;
+    p : inout rrec := (a => '0', b => '0', c => '0', v => (others => '0')));
+end;
+architecture a of record_leaf_child is
+begin
+  process (clk) begin
+    if rising_edge(clk) then p <= slow2(cnt); end if;
+  end process;
+end;
+
+library ieee; use ieee.std_logic_1164.all;
+use work.record_leaf_pkg.all;
+-- An out record formal whose actual has another source: not collapsed, a port in between.
+entity record_leaf_out is
+  port (clk : in std_logic; cnt : in natural; q : out rrec);
+end;
+architecture a of record_leaf_out is
+begin
+  process (clk)
+    variable x : rrec;
+  begin
+    if rising_edge(clk) then
+      x := slow2(cnt);
+      x.c := 'Z';
+      q <= x;
+    end if;
+  end process;
+end;
+
+library ieee; use ieee.std_logic_1164.all;
+use work.record_leaf_pkg.all;
+entity record_leaf is
+  generic (n_cycles : natural := 2400);
+end;
+architecture a of record_leaf is
+  signal clk : std_logic := '0';
+  signal cnt : natural := 0;
+  signal r1, r2, r3, r4, r5, r7 : rec := mk(0);
+  signal r6, r8, r10 : rrec;
+  signal ra : recs := (others => mk(0));
+  signal s1, s2 : srec := smk(0);
+  signal n1 : nrec := nmk(0);
+  signal r9 : wrec;
+begin
+  clk <= not clk after 5 ns when cnt < n_cycles else '0';
+  tick: process (clk) begin
+    if rising_edge(clk) then cnt <= cnt + 1; end if;
+  end process;
+  -- A field driven on its own first.
+  p1: process (clk) begin
+    if rising_edge(clk) then
+      r1.a <= '0';
+      r1 <= slow(cnt);
+    end if;
+  end process;
+  -- Two whole drives in one run: the second takes the first's entries.
+  p2: process (clk) begin
+    if rising_edge(clk) then
+      r2 <= mk(cnt + 7);
+      r2 <= slow(cnt);
+      s2 <= smk(cnt + 7);
+      s2 <= smk(cnt / 4);
+    end if;
+  end process;
+  -- A field after the whole record in one run, also a record field.
+  p3: process (clk) begin
+    if rising_edge(clk) then
+      r3 <= slow(cnt);
+      r3.b <= not slow(cnt).b;
+      n1 <= nmk(cnt / 4);
+      n1.s <= (x => not nmk(cnt / 4).s.x);
+    end if;
+  end process;
+  -- A delayed drive still pending when the next zero-delay drive deletes it.
+  p4: process (clk) begin
+    if rising_edge(clk) then
+      if cnt mod 2 = 0 then
+        r4 <= mk(cnt + 50) after 12 ns;
+        s1 <= smk(cnt + 50) after 12 ns;
+      else
+        r4 <= slow(cnt);
+        s1 <= smk(cnt / 4);
+      end if;
+    end if;
+  end process;
+  -- A record whose field has 'transaction read: no drive of it is skipped.
+  p5: process (clk) begin
+    if rising_edge(clk) then r5 <= slow(cnt); end if;
+  end process;
+  -- Resolved fields with two sources (no direct driver), one with pending delayed drives.
+  p6a: process (clk)
+    variable x : rrec;
+  begin
+    if rising_edge(clk) then
+      x := slow2(cnt);
+      x.c := 'Z';
+      if cnt mod 2 = 0 then
+        r6 <= slow2(cnt + 50) after 12 ns;
+      else
+        r6 <= x;
+      end if;
+    end if;
+  end process;
+  p6b: process (clk)
+    variable y : rrec;
+  begin
+    if rising_edge(clk) then
+      y := (a => 'Z', b => 'Z', c => slow(cnt).c, v => (others => 'Z'));
+      r6 <= y;
+    end if;
+  end process;
+  -- A record that changes in every run (its image is let go) and an element of an array of
+  -- records (a part).
+  p7: process (clk) begin
+    if rising_edge(clk) then
+      r7 <= mk(cnt * 37);
+      ra(cnt mod 4) <= slow(cnt);
+    end if;
+  end process;
+  -- Fields resolved by a function of the design, two sources: no direct driver.
+  p9a: process (clk)
+    variable x : wrec;
+  begin
+    if rising_edge(clk) then
+      x := (a => slow(cnt).a, b => '0');
+      r9 <= x;
+    end if;
+  end process;
+  p9b: process (clk)
+    variable x : wrec;
+  begin
+    if rising_edge(clk) then
+      x := (a => '0', b => slow(cnt).b);
+      r9 <= x;
+    end if;
+  end process;
+  u8: entity work.record_leaf_child port map (clk, cnt, r8);
+  u10: entity work.record_leaf_out port map (clk, cnt, r10);
+  p10: process (clk)
+    variable y : rrec;
+  begin
+    if rising_edge(clk) then
+      y := (a => 'Z', b => 'Z', c => slow(cnt).c, v => (others => 'Z'));
+      r10 <= y;
+    end if;
+  end process;
+  -- A field of a record driven whole in every run, forced and released.
+  p11: process (clk) begin
+    if rising_edge(clk) then
+      if cnt = 1500 then
+        r7.v <= force "101010";
+      elsif cnt = 1520 then
+        r7.v <= release;
+      end if;
+    end if;
+  end process;
+  chk: process (clk)
+    variable k : natural;
+    variable e : rec;
+    variable e2 : rrec;
+    variable en : nrec;
+    variable sh : recs := (others => mk(0));
+  begin
+    if falling_edge(clk) and cnt > 0 then
+      k := cnt - 1;
+      assert r1 = slow(k) report "r1 at " & integer'image(k) severity failure;
+      assert r2 = slow(k) report "r2 at " & integer'image(k) severity failure;
+      assert s2 = smk(k / 4) report "s2 at " & integer'image(k) severity failure;
+      e := slow(k);
+      e.b := not e.b;
+      assert r3 = e report "r3 at " & integer'image(k) severity failure;
+      en := nmk(k / 4);
+      en.s.x := not en.s.x;
+      assert n1 = en report "n1 at " & integer'image(k) severity failure;
+      if k mod 2 = 1 then
+        assert r4 = slow(k) report "r4 at " & integer'image(k) severity failure;
+        assert s1 = smk(k / 4) report "s1 at " & integer'image(k) severity failure;
+        e2 := slow2(k);
+        e2.c := slow(k).c;
+        assert r6 = e2 report "r6 at " & integer'image(k) severity failure;
+      elsif k > 0 then
+        assert r4 = slow(k - 1) report "r4 at " & integer'image(k) severity failure;
+        assert s1 = smk((k - 1) / 4) report "s1 at " & integer'image(k) severity failure;
+        e2 := slow2(k - 1);
+        e2.c := slow(k).c;
+        assert r6 = e2 report "r6 at " & integer'image(k) severity failure;
+      end if;
+      assert r5 = slow(k) report "r5 at " & integer'image(k) severity failure;
+      e := mk(k * 37);
+      if k >= 1500 and k < 1520 then
+        e.v := "101010";
+      end if;
+      assert r7 = e report "r7 at " & integer'image(k) severity failure;
+      assert r9.a = slow(k).a and r9.b = slow(k).b report "r9 at " & integer'image(k) severity failure;
+      e2 := slow2(k);
+      e2.c := slow(k).c;
+      assert r10 = e2 report "r10 at " & integer'image(k) severity failure;
+      assert r8 = slow2(k) report "r8 at " & integer'image(k) severity failure;
+      sh(k mod 4) := slow(k);
+      assert ra = sh report "ra at " & integer'image(k) severity failure;
+    end if;
+  end process;
+  counts: process
+    variable n2, n5 : natural := 0;
+  begin
+    wait on r2, r5.a'transaction;
+    if r2'event then n2 := n2 + 1; end if;
+    if r5.a'transaction'event then n5 := n5 + 1; end if;
+    if cnt = n_cycles then
+      report "r2 events " & integer'image(n2) & " r5.a transactions " & integer'image(n5);
+    end if;
+  end process;
+  done: process
+    variable ch : natural := 0;
+  begin
+    wait until cnt = n_cycles;
+    for i in 1 to n_cycles - 1 loop
+      if slow(i) /= slow(i - 1) then ch := ch + 1; end if;
+    end loop;
+    report "done, r2 changes " & integer'image(ch);
+    wait;
+  end process;
+end;
+"#;

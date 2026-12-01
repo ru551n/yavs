@@ -258,8 +258,16 @@ pub fn cat_inline(regs: usize, w: Width) -> bool {
 
 /// Whether `f` itself may run on a native frame (`docs/decisions.md` "Compiled frames"): a
 /// function or procedure without a static link, small, whose instructions are all lowered
-/// without a step on their fast path; its calls are checked by `native_set`.
+/// without a step on their fast path; its calls are checked by `native_set`. Worked out once per
+/// code object (`Func::native_local`): every link walks the callees of its root again.
 pub fn native_local(prog: &Program, f: &Func) -> bool {
+    let v = f.native_local(|| local(prog, f));
+    // Debug builds check that the kept answer is still the one the code gives.
+    debug_assert_eq!(v, local(prog, f), "stale native_local of {}", f.name);
+    v
+}
+
+fn local(prog: &Program, f: &Func) -> bool {
     matches!(f.kind, FuncKind::Function | FuncKind::Procedure)
         && f.reg_ty.len() <= NC_REGS
         && f.frame <= NC_SLOTS
@@ -539,5 +547,36 @@ mod path_tests {
                 row.name
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use yavs_diag::{FileId, Span};
+    use yavs_ir::{FuncKind, Inst, ProgramBuilder, StmtKind};
+
+    /// `native_local` is kept per code object: a clone whose code is then changed (as the
+    /// optimiser and copies make theirs) is asked again, not answered from the original.
+    #[test]
+    fn a_changed_clone_is_not_answered_from_the_original() {
+        let mut pb = ProgramBuilder::new();
+        let f = pb.declare("f", FuncKind::Procedure, None);
+        let mut fb = pb.define(f);
+        fb.stmt(StmtKind::Return, Span::new(FileId(0), 0, 1));
+        fb.emit(Inst::Ret { v: None });
+        fb.finish();
+        let prog = pb.finish().unwrap();
+        let orig = prog.func(f).unwrap();
+        assert!(super::native_local(&prog, orig));
+        let mut g = orig.clone();
+        g.kind = FuncKind::Process;
+        assert!(
+            !super::native_local(&prog, &g),
+            "a process never runs natively"
+        );
+        assert!(
+            super::native_local(&prog, orig),
+            "the original keeps its answer"
+        );
     }
 }

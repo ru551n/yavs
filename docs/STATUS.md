@@ -4008,7 +4008,7 @@ the unit tests run under `gc-stress` in the CI `llvm` job.
 Where the pieces that live on are now: tier-up policy (`--tier=auto`, the 1 ms sampler, budget, `--tier-heat`, `--tier-compile`) in
 `crates/yavs-rt/src/auto.rs`, with the flags parsed in `crates/yavs/src/elab.rs` (`--tier-max-size`, default 50000 IR instructions,
 still applies); the frame view, the `yavs_rt_*` callbacks (`yavs_rt_step`, `yavs_rt_host`) and `enter`/`call` in `crates/yavs-rt/src/rt.rs`;
-native-frame eligibility (`native_set`, `too_big`) in `crates/yavs-rt/src/native.rs`; frame-mode analyses in `regs.rs`; element loops in
+native-frame eligibility (`native_set`, `too_big`; `native_local` kept per code object, `Func::native_local`) in `crates/yavs-rt/src/native.rs`; frame-mode analyses in `regs.rs`; element loops in
 `eloop.rs`; the `Generator` trait in `generator.rs`; the run-to-run profile in `profile.rs`; `TierHost` and `TIER_UNWIND` in
 `crates/yavs-interp/src/lib.rs`; the IR optimiser (`YAVS_NO_IROPT`) in `crates/yavs-ir/src/opt.rs`. The code generator is
 `crates/yavs-clift`.)

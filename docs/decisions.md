@@ -18291,3 +18291,25 @@ Try-list item 3: the compiled activation (`rt::direct_entry`, inlined `Machine::
 - **Steps 1, 4 and 5 together.** Per activation 321.6 to 303.8 (neorv32), 328.2 to 308.8 (GRLIB), 332.5 to 312.5 (writer_512). Whole forced runs, instructions: neorv32 0.9968, GRLIB 0.9979, Microwatt short 0.9975, writer_512 0.9979, fifo_repack 0.9983, lfsr 0.9985, vai 0.9992 (each step lower than the one before on all seven); under `--cycle` and `--two-state` forced vai and fifo_repack 0.997 to 0.999; the per-operation VUnit cells level (forced: fixed parts within 0.01 percent, slopes within run noise). Cycles, forced and auto, 4 designs, 5 rounds each of the tip and two copies of the base on one core per design, two sittings with the order turned: geomean 1.0034 forced and 0.9895 auto against an A/A of 1.0043 and 0.9956, every design inside its band: level, as expected for about 0.3 percent of instructions. Outputs equal (`same.py` on seven designs, forced and auto, `--cycle` and `--two-state` on neorv32 and Microwatt), gates per test equal to the base.
 - **Step 3 (`run_direct` without the general machinery): not built.** Its parts with the gain need what the crate does not allow: the function and its `RunFn` cached per machine would hold a reference into the runtime (`unsafe` in `yavs-interp`, a user decision) and would miss a code swap, which leaves `NAT_CODE` set (a generation the tier bumps at every swap would be needed); the `Arc<Runtime>` is taken out of `rt_run` because `run_direct` borrows the machine mutably. What is left without them (the root frame's pc without `top()`, the frame test of `release_scratch`) is 2 to 3 instructions and not safe: a `Suspend` that compiled code stepped in a procedure leaves more than one frame.
 - **Step 2 (the constant part of the view as one block): stopped before building.** The fields that do not change for a machine are `inst`, `inst_len`, `nsigs`, `sigtab`, `sigtab_len`, `max_depth`, `owner` (all in `ViewCache` already, the machine's fourth line), `cells`, `pmemo` (at offsets 0x7b8 and 0x7c0) and `drivers`, `ndrivers`: eleven words. As one `repr(C)` block copied whole they would save about 10 instructions per activation (one load and one store a field now, against six 16-byte moves), not the 30 to 50 of the plan, and the block does not fit the line: `ViewCache` grows from 64 to about 112 bytes, which moves `tier_state` and `troots` out of the five lines the kernel prefetches (`activation_fields_are_in_the_first_lines`), and `drivers` would need a refresh at every change. The view reads about eight lines of the machine today (offsets 0x08 to 0x198 and the line of 0x7b8), plus `frames[0]`, the runtime and the kernel context. A new layout of the first lines of `Machine` is a larger change than the plan's step and is left for a decision.
+
+## `native_local` kept per code object (yavs-ir `Func::native_local`, yavs-rt `native.rs`, 2026-12-01, agent)
+
+- **Why:** `native_set` walks every function a root reaches and asks `native_local` of each (`bad_reg`, `is_inline`,
+  `nat_inline` over every instruction). The generator memoises `native_set` per root, so every link walked the
+  closure of its root again: about a quarter of the instructions of a warm forced-compiled start of a short
+  verification-library testbench.
+- **Now:** the answer is kept on the `Func` it was worked out on (`Func::native_local`, an atomic cell; serde-skipped, so
+  stored forms and cache keys do not change). Every caller (`Jit::nset` and `Jit::build`, `Worker::nset`, the policy's
+  free functions) shares it. A new code object starts without it: the optimised copy, a copy in a spare slot, the
+  decoded body of a stored function, and a clone (`NativeMemo::clone` resets it, since the optimiser and copies edit
+  their clones). The answer depends only on the program and the code, which do not change while the program is
+  shared. Debug builds recheck every kept answer, so the test suites check it on every design they run; the test
+  `a_changed_clone_is_not_answered_from_the_original` fails when a clone keeps the answer.
+- **Same code:** cold forced-compiled runs from empty caches of ten verification-library testbenches and six larger
+  designs made the same compiled entries, byte for byte without the build-keyed header, as before.
+- **Measured** (instructions, against main, warm unless said): forced compiled, short verification-library cells
+  0.79 to 0.81 (0.25 G less per run, cycles alike), long ones 0.87 to 0.91; `--tier=auto` cells 0.84 to 1.06 over six
+  runs each (the sampled policy's band); larger designs, both tiers, 0.98 to 1.00; cold runs (empty caches) 0.99 to
+  1.00 forced compiled and within the policy's band under `--tier=auto`.
+- **Not done:** `native_set` itself still runs per root (the call scan and the fixpoint over the closure), and a link
+  still optimises the functions it reaches (`Program::optimized`) before the cache answers.

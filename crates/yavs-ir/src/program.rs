@@ -763,6 +763,10 @@ pub struct Func {
     /// first time asked.
     #[serde(skip)]
     pub(crate) memo: std::sync::OnceLock<Option<Box<crate::MemoSig>>>,
+    /// Whether this code may run on a native frame (`yavs_rt::native::native_local`), worked
+    /// out once per code object: [`Func::native_local`].
+    #[serde(skip)]
+    pub(crate) native: NativeMemo,
     /// The body (`code`, `loc`, `operands`, `resume`) of a function read from a stored program
     /// (see [`lazy_bodies`]): these four are empty here and [`Func::full`] decodes them.
     #[serde(skip)]
@@ -838,6 +842,17 @@ impl Program {
 pub(crate) struct Fetches(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32);
 
 impl Clone for Fetches {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// [`Func::native_local`]: 0 not asked yet, else 1 + the answer. A clone starts again, since
+/// its code may then be edited.
+#[derive(Debug, Default)]
+pub(crate) struct NativeMemo(std::sync::atomic::AtomicU8);
+
+impl Clone for NativeMemo {
     fn clone(&self) -> Self {
         Self::default()
     }
@@ -1092,6 +1107,7 @@ impl Func {
             opt: Default::default(),
             armed: Default::default(),
             memo: Default::default(),
+            native: Default::default(),
             lazy: None,
             fetches: Default::default(),
         }
@@ -1140,6 +1156,7 @@ impl Func {
             opt: Default::default(),
             armed: Default::default(),
             memo: Default::default(),
+            native: Default::default(),
             lazy: None,
             fetches: Default::default(),
         }
@@ -1190,6 +1207,21 @@ impl Func {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// `compute()`, the first time asked of this code object, kept with it: what `native_local`
+    /// of `yavs-rt` says of this code (a pure function of the program and the code). Another
+    /// object for the same function (optimised, a copy in a spare slot, a clone) asks again.
+    pub fn native_local(&self, compute: impl FnOnce() -> bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.native.0.load(Relaxed) {
+            0 => {
+                let v = compute();
+                self.native.0.store(1 + u8::from(v), Relaxed);
+                v
+            }
+            m => m == 2,
+        }
     }
 
     /// The function with its body in place: `self`, or for a function whose body is still

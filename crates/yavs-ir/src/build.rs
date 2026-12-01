@@ -282,6 +282,7 @@ impl ProgramBuilder {
             opt: Default::default(),
             armed: Default::default(),
             memo: Default::default(),
+            native: Default::default(),
             lazy: None,
             fetches: Default::default(),
         });

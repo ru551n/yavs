@@ -18366,9 +18366,10 @@ Try-list item 3: the compiled activation (`rt::direct_entry`, inlined `Machine::
 - **Measured** (bench builds, all-thread user instructions, fresh caches per binary, `--tier=auto`): verification-library cells, 4 fresh
   copies x 6 runs, median of the sixth run: request-reply 10 240 messages 0.53 of main (spread 2.10 to 2.50 G against
   3.66 to 4.13), send-receive 0.74 to 0.86, queue 0.77, short cells level, cold runs level. The library's own suites
-  (1338 tests, 5 runs in a row, two pairs): 0.98 to 0.99 in total at the fifth run, tests of 1 G or more 0.955 to 0.96,
-  tests under 0.3 G 1.005 to 1.008, tests of 0.3 to 1 G 1.01 to 1.03 (tests that left a profile on their cold run and are
-  shorter warm; 15 pairs of base runs vary by 0.99 to 1.02 there). Larger designs warm level (0.993 to 1.000), the
+  (1338 tests, 5 runs in a row, two pairs): 0.98 to 0.99 in total at the fifth run; tests an earlier run of which could
+  leave a profile (over 1.25 G) and of 1 G or more 0.95 to 0.98 at the fourth and fifth runs (pairs of base runs: 0.97
+  to 1.03); the tests that cannot have a profile decide as the base and measured 1.00 to 1.05 by size class, inside what
+  pairs of base runs vary by there (0.96 to 1.06). Larger designs warm level (0.996 to 1.001), the
   start-up of a large SoC 0.99, forced `--tier=clift` identical. Outputs equal everywhere, also on warm runs that took
   86 links.
 - **Not done:** decoding a stored function is still a byte-by-byte decode inside the code generator's own cache format, about

@@ -371,6 +371,17 @@ fn a_listed_function_links_when_asked_after_a_profiled_run() {
     w.in_cache[k] = std::cell::OnceCell::from(true);
     w.counted = false;
     assert!(!w.links_now(f), "no count rule");
+    // A copy of a process (not a clocked one) is left to its own rules, the process itself is not.
+    let (prog, p, [c, _]) = process_with_copies();
+    let mut w = worker_of(prog);
+    w.generator = Box::new(CachedStub);
+    (w.counted, w.earlier.work) = (true, Some(super::profile::JUDGE_MIN_US));
+    for id in [p, c] {
+        w.in_cache[id.0 as usize] = std::cell::OnceCell::from(true);
+    }
+    assert!(!w.is_rtl(c));
+    assert!(w.links_now(p), "the process");
+    assert!(!w.links_now(c), "a copy");
 }
 
 /// What the profile of an earlier run calls hot is a candidate at its first look (#754), whatever

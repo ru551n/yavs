@@ -625,9 +625,9 @@
   }
  },
  "generated": {
-  "commit": "7fad718ccb",
+  "commit": "3fd6d919cb",
   "commit_date": "2026-12-02",
-  "version": "0.22.0"
+  "version": "0.22.1"
  },
  "local": {
   "records": {

@@ -32,6 +32,11 @@ jobs:
   test-and-package:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6]
+        trace: [plain, traced]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -67,6 +72,8 @@ jobs:
         working-directory: editors/vscode
         timeout-minutes: 6
         run: |
+          if [ "${{ matrix.trace }}" = plain ]; then git checkout ecb5787a8 -- extension.js test/vscode/suite.js; fi
+          nproc; lscpu | head -20
           dump() {
             echo "=== DIAG dump at $(date -u +%T)"
             ps -eo pid,ppid,stat,etime,wchan:32,args --forest | awk '!/ \[/' | cut -c1-300
@@ -89,6 +96,7 @@ jobs:
           vsce package --out "yavs-debug-$version.vsix"
           unzip -l "yavs-debug-$version.vsix" | grep -E ' extension/(extension\.js|package\.json)$' | wc -l | grep -qx 2
       - uses: actions/upload-artifact@v4
+        if: false
         with:
           name: vsix
           path: editors/vscode/yavs-debug-*.vsix

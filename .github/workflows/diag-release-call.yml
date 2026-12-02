@@ -1,0 +1,29 @@
+# DIAG only, not for main: calls vscode.yml the way release.yml does.
+name: DIAG release call
+on:
+  pull_request:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 46939917569 -R "$GITHUB_REPOSITORY" -n yavs-x86_64-unknown-linux-gnu -D out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yavs-x86_64-unknown-linux-gnu
+          path: out/*.tar.gz
+  vscode:
+    needs: stage
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: ["1", "2", "3", "4", "5", "6"]
+    uses: ./.github/workflows/vscode.yml
+    with:
+      yavs_artifact: yavs-x86_64-unknown-linux-gnu
+      copy: ${{ matrix.copy }}
+      plain: ${{ matrix.copy == '1' || matrix.copy == '2' || matrix.copy == '3' }}

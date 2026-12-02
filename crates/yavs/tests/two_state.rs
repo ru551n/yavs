@@ -645,3 +645,27 @@ fn run_time_indexed_parts_keep_their_bits() {
         }
     }
 }
+
+/// Plain `--two-state` names the undriven inputs of the design under test that start with a
+/// metavalue (it reads 0 there); a driven design and a run without the option say nothing.
+#[test]
+fn two_state_names_inputs_nothing_drives() {
+    let dir = tempdir("twonote");
+    analyze(&dir, "twonote.vhd");
+    let line = "two-state: 1 input driven by nothing read as 0: twonote.v";
+    for drive in [false, true] {
+        let g = format!("-gdrive={drive}");
+        let run = |flags: &[&str]| {
+            let mut args = vec!["run", "--work=work:lib", "--no-cache", "--tier=interp", &g];
+            args.extend(flags);
+            args.push("twonote");
+            let o = yavs(&dir, &args);
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stderr).into_owned()
+        };
+        assert_eq!(run(&["--two-state"]).contains(line), !drive);
+        assert!(!run(&[]).contains("driven by nothing"));
+        // Cycle mode keeps its own summary line.
+        assert!(!run(&["--cycle", "--two-state"]).contains(line));
+    }
+}

@@ -1790,6 +1790,13 @@ fn prepare(
             return Err((out, 2));
         }
     }
+    // Plain `--two-state`: cycle mode's own start-up line covers the region.
+    if a.two_state.is_some()
+        && !a.cycle_on()
+        && let Some(line) = yavs_cycle::two_state_notice(&e)
+    {
+        eprintln!("{line}");
+    }
     let none = SourceMap::default();
     let flag = if a.dap.is_some() {
         "--dap"

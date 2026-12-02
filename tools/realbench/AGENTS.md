@@ -29,7 +29,7 @@ for an agent that tunes performance or measures a performance change on real tes
 | `sweep.py BIN [--jobs N] [--filter RE]` | The verifier sweep of an optimiser or lowering change: every test compiled whole and run to 1 ns with `YAVS_VERIFY_IR=1` (on a binary with debug assertions, the gate), exit 1 when a function is reported broken; tests whose source is missing are listed as not run |
 | `cpu/` | The harness's own VHDL and C for the CPU workloads: the Microwatt console, JTAG-socket and testbench replacements and its CoreMark port (source id `@harness` in `tests.toml`), and the stored console of the short Microwatt CoreMark (`coremark_short.expected`, section 7a) |
 
-`YAVS_BENCH_TIERFLAGS` (extra arguments after `--tier=` of every yavs run cell, e.g. `--tier-heat=1,0,0` to compile every function at its first call) is not part of the cell name: set it for both binaries of a `--compare`.
+`YAVS_BENCH_TIERFLAGS` (extra arguments after `--tier=` of every yavs run cell, e.g. `--tier-heat=1,0,0` to compile every function at its first call) is not part of the cell name: set it for both binaries of a `--compare`. With `--two-state` in it, a test with `no_two_state` in `tests.toml` (a reason string: the test is not valid under two-state values, as a testbench that relies on an undriven `'U`) is skipped with a `skipped: <name>: <reason>` line instead of timing out.
 
 Categories (`--category`): `rtl-datapath`, `fsm`, `numeric`, `memory`, `records`, `wide-vectors`, `bus-tristate`, `strings-textio`,
 `protected`, `cpu`, and `cpubench` (the long CPU workloads of section 7, opt-in). Run `run.py --list` for the current selection.

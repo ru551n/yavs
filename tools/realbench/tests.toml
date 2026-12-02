@@ -5,7 +5,8 @@
 # tools/corpus whose libraries are built first), files (extra files analysed on top: lib, source, path or glob;
 # lib "@module" = the directory after `modules/`), data (files {source, path} copied into the working directory of the run),
 # relaxed, generics (-gNAME=VALUE), vunit (true = all test cases, or one test case name), stop (--stop-time), std,
-# ok (regex the output must match), excluded (reason; the test is listed but only runs with --tests or --include-excluded). A `driver` test
+# ok (regex the output must match), no_two_state (reason the test is not valid under --two-state: skipped, with a "skipped: <name>: <reason>" line, when
+# YAVS_BENCH_TIERFLAGS holds --two-state), excluded (reason; the test is listed but only runs with --tests or --include-excluded). A `driver` test
 # (driver args and pick) takes its library set and run command from a recorded run of tools/suites.
 # Nothing here is copied from the sources: they are read in place from the corpus cache.
 # CPU workloads (category cpubench, see AGENTS.md section 7): image (a program built by programs.py from pinned sources into the cache;
@@ -488,6 +489,7 @@ path = "hardware/arrays/test/arraywriter/prim32_tc.vhd"
 top = "prim32_tc"
 toplib = "work"
 corpus = ["fletcher-2008"]
+no_two_state = "the testbench never drives bus_wrep_valid (read as 'U', a valid write response); two-state reads 0, so the run never ends"
 
 [[test]]
 name = "olo_fix_madd"

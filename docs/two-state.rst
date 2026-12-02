@@ -97,6 +97,11 @@ With or without ``--cycle``:
   monitor) reads the released line as ``'0'``, so it can report protocol errors that are not there or answer with the
   wrong data. Such a component waits for time, so the design under test leaves it out and it keeps the nine values;
   check the ``design under test`` line when a model is written as RTL only, and when you give ``--two-state=PATH``.
+* A signal of the scope's inputs that nothing drives keeps its ``'U'`` for the whole run in the normal mode, and reads as
+  ``0`` in the scope. A test that worked only because of that ``'U'`` (an undriven ``valid``) can now behave
+  differently, or never end. Without ``--cycle`` yavs says so at the start, naming the signals
+  (``two-state: 3 inputs driven by nothing read as 0: tb.valid, ...``); with ``--cycle`` see below. An unused field of a
+  record port is counted too; it changes nothing.
 * A process of the design under test that assigns a ``'Z'`` literal, such as the tri-state driver of a pad model
   (``pad <= o when oe = '1' else 'Z';``), is left out of the scope found too, so the line keeps its ``'Z'`` and what
   the testbench drives on it; the rest of the design stays two-state. A ``--two-state=PATH`` keeps such a process in
@@ -127,10 +132,8 @@ The region computes with ``0`` and ``1`` too, and these hold for it as well:
 * The region gives back only ``'0'`` and ``'1'``: a process that assigns a metavalue literal (``(others => 'X')`` on
   invalid data, say) gives the ``--init-x`` value there, ``'0'`` without the option, and so does one that copies a
   tri-state line some process outside sets to ``'Z'``. A bus model that checks read data against an expected ``'X'`` fails.
-* A signal the region reads that nothing drives keeps its ``'U'`` for the whole run in the normal mode, and reads as
-  ``0`` in the region. A test that worked only because of that ``'U'`` (an undriven ``valid``) can now behave
-  differently, or never end. The first summary line then adds ``, N inputs driven by nothing read as 0``, and
-  ``--cycle-report`` names them. An unused field of a record port is counted too; it changes nothing.
+* A signal the region reads that nothing drives reads as ``0`` in the region (see above). The first summary line then
+  adds ``, N inputs driven by nothing read as 0``, and ``--cycle-report`` names them.
 * The asserts and reports of the region see these values. An assert that fires in the normal mode only because a value
   is still ``'U'`` (a register before its reset, ``unsigned(addr) < DEPTH`` on an uninitialised address) does not fire,
   and one that holds only because of a metavalue may fire. No cycle-based process gives the library warnings of

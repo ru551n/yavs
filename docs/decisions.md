@@ -18374,3 +18374,12 @@ Try-list item 3: the compiled activation (`rt::direct_entry`, inlined `Machine::
   86 links.
 - **Not done:** decoding a stored function is still a byte-by-byte decode inside the code generator's own cache format, about
   a tenth of a link.
+
+## Plain `--two-state` names the undriven inputs it reads as 0 (yavs, yavs-cycle `region.rs` `two_state_undriven`; user, 2026-12-02)
+
+- **A start-up line, no change of semantics.** Without `--cycle`, `--two-state` prints `two-state: N inputs driven by nothing read as 0: NAMES`
+  for the leaves that `undriven_metas` finds (no driver, no port or constant source, a metavalue start value) and that reach
+  an input port of an instance in the two-state scope. Cycle mode's own summary line (same wording) covers the region. Reads are
+  approximated by ports, as no region says what is read; an unused port is counted.
+- **realbench:** `no_two_state` in `tests.toml` skips a test, with a `skipped:` line, when `YAVS_BENCH_TIERFLAGS` holds `--two-state`
+  (`fletcher_bufferwriter_prim32` never drives its write-response valid and would not end).

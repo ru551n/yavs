@@ -564,6 +564,28 @@ fn reason_error(db: &Db, e: &Elaborated, r: &check::Reason, procs: &[usize]) -> 
     })
 }
 
+/// The words of the start-up line about inputs nothing drives, in cycle mode and in plain
+/// `--two-state`: the normal mode reads their metavalue, the two-state scope 0.
+fn undriven_count(n: usize) -> String {
+    let what = if n == 1 { "input" } else { "inputs" };
+    format!("{n} {what} driven by nothing read as 0")
+}
+
+/// Plain `--two-state` (no cycle region): the line naming the inputs of the two-state scope
+/// that nothing drives and that start with a metavalue; `None` when there are none.
+pub fn two_state_notice(e: &Elaborated) -> Option<String> {
+    let names = region::two_state_undriven(e);
+    let list = match names.len() {
+        0 => return None,
+        1..=8 => names.join(", "),
+        n => format!("{}, and {} more", names[..8].join(", "), n - 8),
+    };
+    Some(format!(
+        "two-state: {}: {list} (what this changes: the two-state page, \"What you give up\")",
+        undriven_count(names.len())
+    ))
+}
+
 /// Select the region of `e` and compile it. Under [`Mode::Strict`], a process left out that is
 /// neither in the top-level design unit nor behavioural is an error with the code of its
 /// reason, all of them listed. Under [`Mode::Report`] only the report is made, nothing is
@@ -634,10 +656,8 @@ pub fn plan(db: &Db, e: &Elaborated, mode: Mode) -> Result<Plan, Vec<Diagnostic>
     if total > sel.members.len() {
         tail.push(format!("{} in the event kernel", total - sel.members.len()));
     }
-    match undriven.len() {
-        0 => {}
-        1 => tail.push("1 input driven by nothing read as 0".to_string()),
-        n => tail.push(format!("{n} inputs driven by nothing read as 0")),
+    if !undriven.is_empty() {
+        tail.push(undriven_count(undriven.len()));
     }
     let summary = if tail.is_empty() {
         format!("{head}\n")

@@ -87,6 +87,7 @@ def load_tests(path=HERE / "tests.toml"):
         t.setdefault("vunit", False)
         t.setdefault("ok", "")
         t.setdefault("excluded", "")
+        t.setdefault("no_two_state", "")  # reason the test is not valid under --two-state (in YAVS_BENCH_TIERFLAGS): it is skipped then
         t.setdefault("optin", "")  # reason a test only runs when named (--tests) or selected by its category
         t.setdefault("console", False)  # true: the standard output must be equal on every tool and match every regex of `expect`
         t.setdefault("expect", [])
@@ -1207,6 +1208,8 @@ def self_test():
     ANALYZE_CALLS = "per-file"
     assert len(item_calls("yavs", tt, items)) == 6
     ANALYZE_CALLS = "batched"
+    ts = [dict(name="a", no_two_state=""), dict(name="b", no_two_state="never ends")]
+    assert skip_two_state(ts, "") == ts and skip_two_state(ts, "--tier-heat=1,0,0") == ts and skip_two_state(ts, "--threads=4 --two-state") == ts[:1]
     print(f"self-test ok ({len(tests)} tests listed)")
 
 
@@ -1255,6 +1258,17 @@ def main():
         return 2
 
 
+def skip_two_state(tests, flags=None):
+    """The tests left when the yavs flags (YAVS_BENCH_TIERFLAGS) hold --two-state: those with `no_two_state` are skipped, each with a visible line."""
+    flags = os.environ.get("YAVS_BENCH_TIERFLAGS", "") if flags is None else flags
+    if "--two-state" not in flags.split():
+        return tests
+    for t in tests:
+        if t["no_two_state"]:
+            print(f"skipped: {t['name']}: {t['no_two_state']}")
+    return [t for t in tests if not t["no_two_state"]]
+
+
 def run(a):
     if a.self_test:
         return self_test() or 0
@@ -1278,6 +1292,7 @@ def run(a):
         tests = [t for t in tests if not t["excluded"]]
     if not a.tests and not a.category:  # opt-in tests (long, need a cross compiler) only when named or selected by category
         tests = [t for t in tests if not t["optin"]]
+    tests = skip_two_state(tests)
     bins = a.compare or ([a.bin] if a.bin else None)
     if not bins:
         raise Fail("give a yavs binary, --compare A B, --report, --list or --self-test")

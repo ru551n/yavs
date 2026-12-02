@@ -1533,6 +1533,30 @@ pub(crate) fn undriven_metas(e: &Elaborated) -> BTreeSet<LeafId> {
         .collect()
 }
 
+/// Plain `--two-state` (no cycle region): the [`undriven_metas`] leaves that reach an input port
+/// of the two-state scope, by name. Ports stand for reads, as no region says what is read.
+pub fn two_state_undriven(e: &Elaborated) -> Vec<String> {
+    use yavs_elab::ObjKind::{ComponentPort, Port};
+    use yavs_kernel::PortMode::{In, Inout};
+    let undriven = undriven_metas(e);
+    let mut reached = BTreeSet::new();
+    for o in &e.nets.objs {
+        if matches!(o.kind, Port(In | Inout) | ComponentPort(In | Inout)) && e.two_in(o.scope) {
+            reached.extend((o.leaves.0.0..o.leaves.1.0).map(LeafId));
+        }
+    }
+    for pe in &e.nets.ports {
+        let formal = e.nets.obj(e.nets.leaf(pe.formal.0).obj);
+        if pe.mode != yavs_kernel::PortMode::Out && e.two_in(formal.scope) {
+            reached.insert(pe.actual.0);
+        }
+    }
+    let names: BTreeSet<String> = (undriven.intersection(&reached))
+        .map(|&l| e.leaf_name(l))
+        .collect();
+    names.into_iter().collect()
+}
+
 /// The signal of a clock, with its element when the signal has several.
 pub(crate) fn clock_name(e: &Elaborated, c: &Clock) -> String {
     match e.nets.leaf(c.leaf).ty.len {

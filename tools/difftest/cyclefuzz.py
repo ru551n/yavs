@@ -2236,7 +2236,7 @@ def norm(out):
 
 
 def strip(err):
-    return "\n".join(l for l in err.splitlines() if not l.startswith(("cycle mode: ", "design under test: ")))
+    return "\n".join(l for l in err.splitlines() if not l.startswith(("cycle mode: ", "design under test: ", "two-state: ")))
 
 
 def one(seed, a, binary):

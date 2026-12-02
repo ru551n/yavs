@@ -1,0 +1,1 @@
+`--two-state` without `--cycle` now names, at start-up, the inputs of the two-state scope that nothing drives and that start with a metavalue: they read 0 there, which can change a test that relied on the undriven value.

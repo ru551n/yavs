@@ -1,7 +1,8 @@
 # DIAG only, not for main: calls vscode.yml the way release.yml does.
 name: DIAG release call
 on:
-  pull_request:
+  push:
+    tags: ["diag-vscode-*"]
 permissions:
   contents: read
   actions: read

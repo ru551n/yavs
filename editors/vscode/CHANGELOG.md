@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22.0 (2026-12-02)
+
+- Needs yavs 0.22.0 or later. All changes: the yavs 0.22.0 release notes.
+
 ## 0.21.2 (2026-11-20)
 
 - Needs yavs 0.21.2 or later. All changes: the yavs 0.21.2 release notes.

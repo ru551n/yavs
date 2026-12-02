@@ -1,1 +1,0 @@
-Under `--tier=auto`, a test that ran before and left a run-to-run profile links the compiled code the cache already holds as soon as a function is asked for, instead of waiting for the run to look long or the function to look hot: reruns of longer testbenches start running compiled code earlier and run times vary less between reruns.

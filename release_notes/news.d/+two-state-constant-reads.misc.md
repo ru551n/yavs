@@ -1,1 +1,0 @@
-Under `--two-state`, a record or array constant with metavalues that is not a literal (made by a function or from other constants) read as a whole in a process no longer maps its value at every read. The values are those of earlier versions, for every `--init-x`.

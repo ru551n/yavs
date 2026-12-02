@@ -223,8 +223,8 @@
      "failed": [],
      "groups": {
       "access": [
-       8,
-       8
+       9,
+       9
       ],
       "arith": [
        8,
@@ -247,16 +247,16 @@
        12
       ],
       "generics": [
-       60,
-       60
+       62,
+       62
       ],
       "held": [
        12,
        12
       ],
       "hierarchy": [
-       112,
-       112
+       125,
+       125
       ],
       "ieee": [
        26,
@@ -271,12 +271,12 @@
        2
       ],
       "process": [
-       63,
-       63
+       106,
+       106
       ],
       "protected": [
-       29,
-       29
+       34,
+       34
       ],
       "psl": [
        16,
@@ -299,8 +299,8 @@
        5
       ],
       "scalar": [
-       24,
-       24
+       32,
+       32
       ],
       "shared": [
        4,
@@ -328,8 +328,8 @@
      "failed": [],
      "groups": {
       "access": [
-       8,
-       8
+       9,
+       9
       ],
       "arith": [
        8,
@@ -352,16 +352,16 @@
        12
       ],
       "generics": [
-       60,
-       60
+       62,
+       62
       ],
       "held": [
        12,
        12
       ],
       "hierarchy": [
-       112,
-       112
+       125,
+       125
       ],
       "ieee": [
        26,
@@ -376,12 +376,12 @@
        2
       ],
       "process": [
-       63,
-       63
+       106,
+       106
       ],
       "protected": [
-       29,
-       29
+       34,
+       34
       ],
       "psl": [
        16,
@@ -404,8 +404,8 @@
        5
       ],
       "scalar": [
-       24,
-       24
+       32,
+       32
       ],
       "shared": [
        4,
@@ -433,8 +433,8 @@
      "failed": [],
      "groups": {
       "access": [
-       8,
-       8
+       9,
+       9
       ],
       "arith": [
        8,
@@ -457,16 +457,16 @@
        12
       ],
       "generics": [
-       60,
-       60
+       62,
+       62
       ],
       "held": [
        12,
        12
       ],
       "hierarchy": [
-       112,
-       112
+       125,
+       125
       ],
       "ieee": [
        26,
@@ -481,12 +481,12 @@
        2
       ],
       "process": [
-       63,
-       63
+       106,
+       106
       ],
       "protected": [
-       29,
-       29
+       34,
+       34
       ],
       "psl": [
        16,
@@ -509,8 +509,8 @@
        5
       ],
       "scalar": [
-       24,
-       24
+       32,
+       32
       ],
       "shared": [
        4,
@@ -537,7 +537,7 @@
    }
   },
   "discrepancies": {
-   "cases": 283,
+   "cases": 291,
    "output_tail": "",
    "yavs_matches_expected": true
   },
@@ -546,10 +546,9 @@
     "classes": {
      "analysis": 23,
      "elab": 7,
-     "oracle": 25,
+     "oracle": 26,
      "pass": 1014,
-     "skip": 403,
-     "timeout": 1
+     "skip": 403
     },
     "pass_list": 995,
     "pass_list_regressions": [],
@@ -626,9 +625,9 @@
   }
  },
  "generated": {
-  "commit": "07eb051451",
-  "commit_date": "2026-11-20",
-  "version": "0.21.2"
+  "commit": "7fad718ccb",
+  "commit_date": "2026-12-02",
+  "version": "0.22.0"
  },
  "local": {
   "records": {
@@ -3398,6 +3397,62 @@
     "kind": "LRM clear",
     "lrm": "14.4.2.1",
     "yavs": "OK"
+   },
+   {
+    "case": "object-range-bound-variable",
+    "decided": "agent, 2026-11-20 (#1174, L146)",
+    "kind": "LRM clear",
+    "lrm": "14.4.2.1",
+    "yavs": "OK"
+   },
+   {
+    "case": "out-port-range-called-again",
+    "decided": "agent, 2026-11-20 (#1177, L146)",
+    "kind": "LRM clear",
+    "lrm": "14.3.2, 14.4.2.1",
+    "yavs": "OK"
+   },
+   {
+    "case": "copy-back-range",
+    "decided": "agent, 2026-11-20 (#1175)",
+    "kind": "LRM clear",
+    "lrm": "4.2.2.2",
+    "yavs": "FATAL"
+   },
+   {
+    "case": "out-formal-entry-value",
+    "decided": "user, 2026-11-21 (#1184)",
+    "kind": "LRM clear",
+    "lrm": "4.2.2.2, 14.6 b) 5), 6.4.2.4",
+    "yavs": "OK"
+   },
+   {
+    "case": "scalar-param-copy-observed",
+    "decided": "agent (#1187, lrm-checks L193)",
+    "kind": "LRM clear",
+    "lrm": "4.2.2.2",
+    "yavs": "OK"
+   },
+   {
+    "case": "sig-param-range",
+    "decided": "user, 2026-11-21 (#1181, L190)",
+    "kind": "LRM clear",
+    "lrm": "4.2.2.3, 14.7.3",
+    "yavs": "FATAL"
+   },
+   {
+    "case": "port-range",
+    "decided": "user, 2026-11-21 (#1183, L192)",
+    "kind": "LRM clear",
+    "lrm": "6.5.7.1, 14.3.5, 14.7.3",
+    "yavs": "FATAL"
+   },
+   {
+    "case": "file-read-range",
+    "decided": "agent, 2026-11-20 (#1175)",
+    "kind": "LRM clear",
+    "lrm": "5.5.2, 4.2.2.2",
+    "yavs": "FATAL"
    },
    {
     "case": "subtype-of-subtype-bound-once",

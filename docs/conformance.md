@@ -1,15 +1,15 @@
 # yavs conformance report
 
-Generated: yavs 0.21.2 at commit `07eb051451` (2026-11-20) by `tools/conformance/run.py`; do not edit by hand.
+Generated: yavs 0.22.0 at commit `7fad718ccb` (2026-12-02) by `tools/conformance/run.py`; do not edit by hand.
 
 yavs is checked by running the test suites of VHDL libraries, a VHDL language test suite and real designs on it, and by comparing its output
-with two established open-source VHDL simulators, called sim1 and sim2 here. Each suite judges its own tests. Over the suites below, 15182 of 15285
+with two established open-source VHDL simulators, called sim1 and sim2 here. Each suite judges its own tests. Over the suites below, 15262 of 15365
 tests pass; every failure is tracked as an issue. This is evidence, not a proof of correctness.
 
 | Project or suite | What it is | Passed / total |
 | --- | --- | ---: |
-| Differential testbenches | small testbenches of this repository; output must equal sim1's, at 1 and 4 threads | 764/764 |
-| Known simulator differences | one reproducer per case where simulators disagree | 283/283 |
+| Differential testbenches | small testbenches of this repository; output must equal sim1's, at 1 and 4 threads | 836/836 |
+| Known simulator differences | one reproducer per case where simulators disagree | 291/291 |
 | sim1's regression tests | a reference simulator's own self-checking tests (runnable ones) | 1014/1070 |
 | sim2's regression tests | a reference simulator's own self-checking tests (runnable ones) | 463/504 |
 | VESTs | VHDL-1993 language test suite | 3694/3694 |
@@ -38,32 +38,32 @@ Every testbench of `tests/corpus` runs on yavs and its normalised output is comp
 
 | group | 1 thread | 4 threads | 4 threads shuffled |
 | --- | --- | --- | --- |
-| access | 8/8 | 8/8 | 8/8 |
+| access | 9/9 | 9/9 | 9/9 |
 | arith | 8/8 | 8/8 | 8/8 |
 | composite | 182/182 | 182/182 | 182/182 |
 | delta | 24/24 | 24/24 | 24/24 |
 | env | 16/16 | 16/16 | 16/16 |
 | force | 12/12 | 12/12 | 12/12 |
-| generics | 60/60 | 60/60 | 60/60 |
+| generics | 62/62 | 62/62 | 62/62 |
 | held | 12/12 | 12/12 | 12/12 |
-| hierarchy | 112/112 | 112/112 | 112/112 |
+| hierarchy | 125/125 | 125/125 | 125/125 |
 | ieee | 26/26 | 26/26 | 26/26 |
 | implicit | 9/9 | 9/9 | 9/9 |
 | postponed | 2/2 | 2/2 | 2/2 |
-| process | 63/63 | 63/63 | 63/63 |
-| protected | 29/29 | 29/29 | 29/29 |
+| process | 106/106 | 106/106 | 106/106 |
+| protected | 34/34 | 34/34 | 34/34 |
 | psl | 16/16 | 16/16 | 16/16 |
 | reflect | 17/17 | 17/17 | 17/17 |
 | report | 10/10 | 10/10 | 10/10 |
 | resolution | 29/29 | 29/29 | 29/29 |
 | rtl | 5/5 | 5/5 | 5/5 |
-| scalar | 24/24 | 24/24 | 24/24 |
+| scalar | 32/32 | 32/32 | 32/32 |
 | shared | 4/4 | 4/4 | 4/4 |
 | sigassign | 50/50 | 50/50 | 50/50 |
 | std93 | 6/6 | 6/6 | 6/6 |
 | synopsys | 20/20 | 20/20 | 20/20 |
 | textio | 20/20 | 20/20 | 20/20 |
-| total | 764/764 | 764/764 | 764/764 |
+| total | 836/836 | 836/836 | 836/836 |
 
 Failing: none.
 
@@ -85,8 +85,8 @@ Not passing: sim1: 56; sim2: 41 (the classes of each are in `docs/conformance.js
 ### Known simulator differences
 
 [`docs/design/simulator-discrepancies.md`](https://github.com/ru551n/yavs/blob/main/docs/design/simulator-discrepancies.md) lists every case where the references disagree with each other, with the language reference or with yavs:
-283 catalogued behaviours, each with a reproducer under `tests/discrepancies/<case>/`. CI runs every reproducer on yavs and fails when yavs's output
-differs from the recorded one (matches). Kinds: LRM clear 184, LRM ambiguity 85, reference bug 9, other 4, library availability 1.
+291 catalogued behaviours, each with a reproducer under `tests/discrepancies/<case>/`. CI runs every reproducer on yavs and fails when yavs's output
+differs from the recorded one (matches). Kinds: LRM clear 192, LRM ambiguity 85, reference bug 9, other 4, library availability 1.
 
 Policy (`docs/plan.md`): where the language reference is clear, yavs follows it even against all references; where it is unclear yavs is permissive
 and follows the majority of the references that run the construct. The verdicts of each reference are in the catalogue; the table gives the clause, the kind,
@@ -366,6 +366,14 @@ and yavs's verdict.
 | [`short-circuit-constant-false-effect`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/short-circuit-constant-false-effect) | 9.2.2 | LRM clear | OK |
 | [`index-constraint-element-bound`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/index-constraint-element-bound) | 5.3.2.2 | LRM clear | FATAL |
 | [`subtype-range-bound-variable`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/subtype-range-bound-variable) | 14.4.2.1 | LRM clear | OK |
+| [`object-range-bound-variable`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/object-range-bound-variable) | 14.4.2.1 | LRM clear | OK |
+| [`out-port-range-called-again`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/out-port-range-called-again) | 14.3.2, 14.4.2.1 | LRM clear | OK |
+| [`copy-back-range`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/copy-back-range) | 4.2.2.2 | LRM clear | FATAL |
+| [`out-formal-entry-value`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/out-formal-entry-value) | 4.2.2.2, 14.6 b) 5), 6.4.2.4 | LRM clear | OK |
+| [`scalar-param-copy-observed`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/scalar-param-copy-observed) | 4.2.2.2 | LRM clear | OK |
+| [`sig-param-range`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/sig-param-range) | 4.2.2.3, 14.7.3 | LRM clear | FATAL |
+| [`port-range`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/port-range) | 6.5.7.1, 14.3.5, 14.7.3 | LRM clear | FATAL |
+| [`file-read-range`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/file-read-range) | 5.5.2, 4.2.2.2 | LRM clear | FATAL |
 | [`subtype-of-subtype-bound-once`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/subtype-of-subtype-bound-once) | 14.4.2.1 | LRM clear | OK |
 | [`unused-constant-index-constraint`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/unused-constant-index-constraint) | 5.3.2.2, 14.4.2.1 | LRM clear | REJECT |
 | [`assert-format-get`](https://github.com/ru551n/yavs/tree/main/tests/discrepancies/assert-format-get) | std.env (2019) | LRM ambiguity | not run |

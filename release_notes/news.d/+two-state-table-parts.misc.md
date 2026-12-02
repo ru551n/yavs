@@ -1,1 +1,0 @@
-Under `--two-state`, an element or field of a constant table with metavalues read by a run-time index (an instruction decoder's table in a trace) no longer maps its values at every read. The values are those of earlier versions, for every `--init-x`.

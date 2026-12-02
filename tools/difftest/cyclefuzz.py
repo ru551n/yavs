@@ -2210,6 +2210,8 @@ def norm(out):
     """stdout without the metavalue warnings of time 0 (an expression actual of a port is 'U'
     until its equivalent process first runs, and cycle-based processes give no ieee warnings),
     and without the reports of the design's combinational asserts (on settled values in cycle mode, A52)."""
+    if not CONTRACT["exact"]:  # two-state: cycle mode has other delta counts in the stamps (D14)
+        out = re.sub(r"^(\*\* \w+: \d+fs)\+\d+:", r"\1+0:", out, flags=re.M)
     lines, keep = out.splitlines(), []
     i = 0
     while i < len(lines):

@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 # Same pattern as ci.yml: a newer push cancels the older run, tags are never cancelled. The prefix
 # keeps a release run's call out of the group of its ci.yml call (github.workflow is the caller's).
@@ -30,7 +31,7 @@ concurrency:
 jobs:
   test-and-package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -40,25 +41,13 @@ jobs:
       - name: System libraries for VS Code
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb libgbm1 libnss3 libasound2t64 libgtk-3-0t64 libxkbfile1 libsecret-1-0
-      - uses: dtolnay/rust-toolchain@stable
-        if: inputs.yavs_artifact == ''
-      - uses: Swatinem/rust-cache@v2
-        if: inputs.yavs_artifact == ''
-      - name: Build yavs
-        if: inputs.yavs_artifact == ''
+          sudo apt-get install -y --no-install-recommends gdb strace xvfb libgbm1 libnss3 libasound2t64 libgtk-3-0t64 libxkbfile1 libsecret-1-0
+      - name: DIAG release archive of run 46939917569
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo build --locked -p yavs
-          echo "YAVS=$PWD/target/debug/yavs" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
-        if: inputs.yavs_artifact != ''
-        with:
-          name: ${{ inputs.yavs_artifact }}
-          path: ${{ runner.temp }}/yavs-archive
-      - name: Unpack the yavs archive
-        if: inputs.yavs_artifact != ''
-        run: |
-          cd "$RUNNER_TEMP/yavs-archive"
+          mkdir -p "$RUNNER_TEMP/yavs-archive" && cd "$RUNNER_TEMP/yavs-archive"
+          gh run download 46939917569 -R "$GITHUB_REPOSITORY" -n yavs-x86_64-unknown-linux-gnu
           tar xzf yavs-*.tar.gz
           echo "YAVS=$(echo "$PWD"/yavs-*-x86_64-unknown-linux-gnu/yavs)" >> "$GITHUB_ENV"
       - run: |
@@ -76,7 +65,23 @@ jobs:
         run: node test/client.js "$YAVS"
       - name: Test in a headless VS Code
         working-directory: editors/vscode
-        run: xvfb-run -a node test/vscode/run.js "$YAVS"
+        timeout-minutes: 6
+        run: |
+          dump() {
+            echo "=== DIAG dump at $(date -u +%T)"
+            ps -eo pid,ppid,stat,etime,wchan:32,args --forest | awk '!/ \[/' | cut -c1-300
+            ss -ltnp || true
+            for p in $(pgrep -x yavs); do
+              echo "=== yavs $p: $(tr '\0' ' ' < /proc/$p/cmdline)"
+              echo "cwd: $(readlink /proc/$p/cwd)"
+              ls -l /proc/$p/fd
+              for t in /proc/$p/task/*; do echo "task $t $(cat $t/comm) $(cat $t/wchan) $(cut -d' ' -f3 $t/stat)"; done
+              sudo gdb -p $p -batch -ex 'thread apply all bt' 2>&1 | awk '!/^\[New LWP/' | head -200
+              sudo timeout 5 strace -f -tt -p $p 2>&1 | head -60
+            done
+          }
+          ( sleep 75; dump; sleep 60; dump ) &
+          xvfb-run -a node test/vscode/run.js "$YAVS"
       - name: Package
         working-directory: editors/vscode
         run: |

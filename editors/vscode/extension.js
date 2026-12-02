@@ -65,13 +65,16 @@ class Factory {
     const exe = c.yavsPath || 'yavs';
     const cwd = c.cwd || (vscode.workspace.workspaceFolders || [])[0]?.uri.fsPath;
     if ((c.sources || []).length > 0) {
+      console.log('PHASE analyze start');
       const r = spawnSync(exe, ['analyze', ...libArgs(c), ...c.sources], { cwd, encoding: 'utf8' });
+      console.log('PHASE analyze done ' + r.status);
       if (r.error || r.status !== 0) {
         const msg = r.error ? r.error.message : (r.stderr || r.stdout);
         vscode.window.showErrorMessage(`yavs analyze failed: ${msg}`);
         return undefined;
       }
     }
+    console.log('PHASE adapter ' + runArgs(c).join(' '));
     return new vscode.DebugAdapterExecutable(exe, runArgs(c), { cwd });
   }
 }

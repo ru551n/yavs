@@ -19,6 +19,7 @@ function waitFor(what, ms, register) {
 }
 
 async function run() {
+  console.log('PHASE start main');
   const folder = vscode.workspace.workspaceFolders[0];
   const tb = vscode.Uri.joinPath(folder.uri, 'tb.vhd');
   const doc = await vscode.workspace.openTextDocument(tb);
@@ -45,9 +46,12 @@ async function run() {
     }),
   });
   const stopped = waitFor('stopped', 60000, (r) => (onStop = r));
+  console.log('PHASE startDebugging Debug tb');
   const started = await vscode.debug.startDebugging(folder, 'Debug tb');
+  console.log('PHASE started Debug tb');
   assert.ok(started, 'startDebugging failed');
   const s = await stopped;
+  console.log('PHASE first stop');
   assert.equal(s.reason, 'breakpoint');
 
   const session = vscode.debug.activeDebugSession;
@@ -118,7 +122,9 @@ async function run() {
 
   const ended = waitFor('end of session', 60000, (r) => vscode.debug.onDidTerminateDebugSession(r));
   await session.customRequest('continue', { threadId: 1 });
+  console.log('PHASE continue to end');
   await ended;
+  console.log('PHASE ended main session');
   assert.equal(stops.length, 4);
 
   await launchThatCannotStart(folder);
@@ -140,7 +146,8 @@ const MORE = {
 };
 
 /** #938, #959, #942: what the views ask of a shared variable, and the Threads and Call Stack names. */
-async function sharedVariablesAndThreads(folder, stoppedAgain) {
+async function sharedVariablesAndThreads(...a) { console.log("PHASE start sharedVariablesAndThreads"); const r = await sharedVariablesAndThreads_(...a); console.log("PHASE end sharedVariablesAndThreads"); return r; }
+async function sharedVariablesAndThreads_(folder, stoppedAgain) {
   const more = vscode.Uri.joinPath(folder.uri, 'more.vhd');
   vscode.debug.removeBreakpoints(vscode.debug.breakpoints);
   vscode.debug.addBreakpoints([
@@ -181,7 +188,8 @@ async function sharedVariablesAndThreads(folder, stoppedAgain) {
 }
 
 /** #939: the report reaches the Debug Console while the process still runs. */
-async function reportBeforeALoop(folder) {
+async function reportBeforeALoop(...a) { console.log("PHASE start reportBeforeALoop"); const r = await reportBeforeALoop_(...a); console.log("PHASE end reportBeforeALoop"); return r; }
+async function reportBeforeALoop_(folder) {
   let onOutput;
   const output = waitFor('the report', 60000, (r) => (onOutput = r));
   const reg = vscode.debug.registerDebugAdapterTrackerFactory('yavs', {
@@ -206,9 +214,11 @@ async function waitingRun(folder, args) {
     cwd: folder.uri.fsPath,
     stdio: ['ignore', 'ignore', 'pipe'],
   });
+  console.log('PHASE waitingRun spawn ' + args.join(' '));
   const port = await new Promise((resolve, reject) => {
     run.on('error', reject);
     run.stderr.on('data', (d) => {
+      console.log('PHASE waitingRun stderr: ' + d);
       const m = /listening on 127\.0\.0\.1:(\d+)/.exec(d.toString());
       if (m) resolve(Number(m[1]));
     });
@@ -218,7 +228,8 @@ async function waitingRun(folder, args) {
 
 /** #963: the debug toolbar's Restart on an attached session runs again from time 0 in the same
  * run, and when the run cannot, says why and keeps the session. */
-async function restartWhenAttached(folder, tb, stoppedAgain) {
+async function restartWhenAttached(...a) { console.log("PHASE start restartWhenAttached"); const r = await restartWhenAttached_(...a); console.log("PHASE end restartWhenAttached"); return r; }
+async function restartWhenAttached_(folder, tb, stoppedAgain) {
   vscode.debug.addBreakpoints([
     new vscode.SourceBreakpoint(new vscode.Location(tb, new vscode.Position(19, 0))),
   ]);
@@ -246,12 +257,15 @@ async function restartWhenAttached(folder, tb, stoppedAgain) {
   const done = waitFor('end of the attached run', 60000, (r) => vscode.debug.onDidTerminateDebugSession(r));
   await vscode.debug.stopDebugging(session);
   await done;
+  console.log('PHASE await exited');
   await exited;
+  console.log('PHASE exited');
   await restartRefused(folder, tb, stoppedAgain);
 }
 
 /** With `--load`, the run cannot restart: VS Code gets the reason as a notice and the session stays. */
-async function restartRefused(folder, tb, stoppedAgain) {
+async function restartRefused(...a) { console.log("PHASE start restartRefused"); const r = await restartRefused_(...a); console.log("PHASE end restartRefused"); return r; }
+async function restartRefused_(folder, tb, stoppedAgain) {
   const { port, exited } = await waitingRun(folder, ['--load=libm.so.6']);
   let onNotice;
   const notice = waitFor('the notice', 60000, (r) => (onNotice = r));
@@ -280,12 +294,15 @@ async function restartRefused(folder, tb, stoppedAgain) {
   const done = waitFor('end of the refused run', 60000, (r) => vscode.debug.onDidTerminateDebugSession(r));
   await vscode.debug.stopDebugging(session);
   await done;
+  console.log('PHASE await exited');
   await exited;
+  console.log('PHASE exited');
 }
 
 /** A wrong `top`: the session does not start, and the adapter's answer holds the diagnostic that VS
  * Code shows (#934). */
-async function launchThatCannotStart(folder) {
+async function launchThatCannotStart(...a) { console.log("PHASE start launchThatCannotStart"); const r = await launchThatCannotStart_(...a); console.log("PHASE end launchThatCannotStart"); return r; }
+async function launchThatCannotStart_(folder) {
   const seen = [];
   const reg = vscode.debug.registerDebugAdapterTrackerFactory('yavs', {
     createDebugAdapterTracker: () => ({
@@ -313,7 +330,8 @@ async function launchThatCannotStart(folder) {
 
 /** `surfer` in a launch configuration: a fake WCP endpoint asks for a declaration, and the file
  * opens at its line. */
-async function surferGoesToTheDeclaration(folder, tb, stoppedAgain) {
+async function surferGoesToTheDeclaration(...a) { console.log("PHASE start surferGoesToTheDeclaration"); const r = await surferGoesToTheDeclaration_(...a); console.log("PHASE end surferGoesToTheDeclaration"); return r; }
+async function surferGoesToTheDeclaration_(folder, tb, stoppedAgain) {
   let send;
   const added = [];
   const server = net.createServer((sock) => {
@@ -395,7 +413,8 @@ async function surferGoesToTheDeclaration(folder, tb, stoppedAgain) {
 
 /** The VUnit flow: a run waits on port 4711, and "yavs: Attach" needs no launch.json entry. A
  * look at the port first must not take the run's one session. */
-async function attachWithNoConfiguration(folder, tb, stoppedAgain) {
+async function attachWithNoConfiguration(...a) { console.log("PHASE start attachWithNoConfiguration"); const r = await attachWithNoConfiguration_(...a); console.log("PHASE end attachWithNoConfiguration"); return r; }
+async function attachWithNoConfiguration_(folder, tb, stoppedAgain) {
   vscode.debug.addBreakpoints([
     new vscode.SourceBreakpoint(new vscode.Location(tb, new vscode.Position(19, 0))),
   ]);
@@ -404,6 +423,9 @@ async function attachWithNoConfiguration(folder, tb, stoppedAgain) {
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   const exited = new Promise((resolve) => run.on('exit', resolve));
+  run.stderr.on('data', (d) => console.log('PHASE yavs4711 stderr: ' + d));
+  run.on('exit', (c, sg) => console.log('PHASE yavs4711 exit ' + c + ' ' + sg));
+  console.log('PHASE wait for waiting-for-a-debugger');
   await new Promise((resolve, reject) => {
     run.on('error', reject);
     run.stderr.on('data', (d) => d.toString().includes('waiting for a debugger') && resolve());
@@ -424,7 +446,9 @@ async function attachWithNoConfiguration(folder, tb, stoppedAgain) {
   await new Promise((r) => setTimeout(r, 500));
   await session.customRequest('continue', { threadId: s.threadId });
   await ended;
+  console.log('PHASE await exited');
   await exited;
+  console.log('PHASE exited');
 }
 
 module.exports = { run };

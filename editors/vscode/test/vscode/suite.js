@@ -5,6 +5,7 @@
 
 const assert = require('assert');
 const cp = require('child_process');
+const { EventEmitter } = require('events');
 const net = require('net');
 const vscode = require('vscode');
 
@@ -18,7 +19,35 @@ function waitFor(what, ms, register) {
   });
 }
 
+/** The first match of `re` in what `run` has written to stderr so far. One line can come in
+ * several chunks: yavs writes the parts of a line separately. */
+function stderrMatch(run, re, what) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`timeout waiting for ${what}`)), 60000);
+    let text = '';
+    run.on('error', reject);
+    run.stderr.on('data', (d) => {
+      const m = re.exec((text += d));
+      if (m) {
+        clearTimeout(t);
+        resolve(m);
+      }
+    });
+  });
+}
+
+const LISTENING = /listening on 127\.0\.0\.1:(\d+)\r?\n/;
+
+/** The port line split where the 0.22.0 release run hung (the port came in a chunk of its own). */
+async function splitPortLine() {
+  const fake = Object.assign(new EventEmitter(), { stderr: new EventEmitter() });
+  const m = stderrMatch(fake, LISTENING, 'a split line');
+  for (const d of ['yavs: DAP listening on 127.0.0.1:', '384', '17\n']) fake.stderr.emit('data', Buffer.from(d));
+  assert.equal((await m)[1], '38417');
+}
+
 async function run() {
+  await splitPortLine();
   const folder = vscode.workspace.workspaceFolders[0];
   const tb = vscode.Uri.joinPath(folder.uri, 'tb.vhd');
   const doc = await vscode.workspace.openTextDocument(tb);
@@ -206,13 +235,7 @@ async function waitingRun(folder, args) {
     cwd: folder.uri.fsPath,
     stdio: ['ignore', 'ignore', 'pipe'],
   });
-  const port = await new Promise((resolve, reject) => {
-    run.on('error', reject);
-    run.stderr.on('data', (d) => {
-      const m = /listening on 127\.0\.0\.1:(\d+)/.exec(d.toString());
-      if (m) resolve(Number(m[1]));
-    });
-  });
+  const port = Number((await stderrMatch(run, LISTENING, 'the port of the run'))[1]);
   return { run, port, exited: new Promise((resolve) => run.on('exit', resolve)) };
 }
 
@@ -404,10 +427,7 @@ async function attachWithNoConfiguration(folder, tb, stoppedAgain) {
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   const exited = new Promise((resolve) => run.on('exit', resolve));
-  await new Promise((resolve, reject) => {
-    run.on('error', reject);
-    run.stderr.on('data', (d) => d.toString().includes('waiting for a debugger') && resolve());
-  });
+  await stderrMatch(run, /waiting for a debugger/, 'the run on port 4711');
   const stopped = stoppedAgain();
   await vscode.commands.executeCommand('yavs.attach');
   const s = await stopped;

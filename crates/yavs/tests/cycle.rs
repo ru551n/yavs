@@ -4033,6 +4033,45 @@ fn ifs_on_one_condition_join_and_look_alike_ones_do_not() {
     }
 }
 
+/// `if`s on one condition join in the members of a loop group too: a vector written bit by bit
+/// under one signal joins; `if`s under a variable each branch changes, and conditions computed
+/// alike from other values, stay apart. Both contracts, with blocks skipped and not.
+#[test]
+fn ifs_join_in_loop_groups_and_changed_conditions_do_not() {
+    let dir = tempdir("cycle-loopjoin");
+    analyze(&dir, "loopjoin.vhd", include_str!("cycle/loopjoin.vhd"));
+    for w in [1, 63, 64, 65, 128] {
+        let g = format!("-gW={w}");
+        for t in tiers() {
+            let t = [&t[..], &[&g[..]]].concat();
+            let (normal, _) = run(&dir, &t, "cycle_loopjoin");
+            assert_eq!(normal.len(), 24, "{w} {t:?} {normal:?}");
+            for mode in [&["--cycle", "--two-state"][..], &["--cycle"]] {
+                for skip in ["off", "on", "flip"] {
+                    let (cycle, err) = run_vars(
+                        &dir,
+                        &[&t[..], mode].concat(),
+                        "cycle_loopjoin",
+                        &[("YAVS_CYCLE_BLOCKSKIP", skip)],
+                    );
+                    assert_eq!(cycle, normal, "width {w} {t:?} {mode:?} {skip}\n{err}");
+                    assert!(
+                        err.contains("cycle mode: 2 of 4 processes run cycle-based"),
+                        "{w}: {err}"
+                    );
+                }
+            }
+        }
+    }
+    let err = with_report(
+        &dir,
+        &["--cycle", "--two-state"],
+        "cycle_loopjoin",
+        String::new(),
+    );
+    assert!(err.contains("a loop group of 2 processes"), "{err}");
+}
+
 /// Globally static calls on bits and slices of elements of constant arrays, folded from
 /// elaboration's values: an element has its subtype's index range, also when bit-string literals
 /// (`0 to n - 1`) gave it. Elaboration had read them by the literal's range (found by the fuzzer).

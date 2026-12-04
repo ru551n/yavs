@@ -1432,7 +1432,9 @@ pub(crate) fn compile<'a>(
     };
     let bodies: Vec<std::ops::Range<usize>> = (bodies.iter().enumerate())
         .map(|(b, (ops, checked))| {
-            pack(&mut funs, &format!("loop_{b}"), parts(ops), *checked, None)
+            // Joined as the settle's steps are: a register file in a loop group branched per bit.
+            let ops = owned_parts(join_ifs(ops, keep));
+            pack(&mut funs, &format!("loop_{b}"), ops, *checked, None)
         })
         .collect();
     let shaped: Vec<std::ops::Range<usize>> = (shapes.iter().enumerate())

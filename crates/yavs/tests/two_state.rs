@@ -519,8 +519,8 @@ fn signals_driven_in_parts_or_from_clean_constants_read_right() {
 /// register, another such copy) with literals `0` and `1` runs in the kernel; one that reads a
 /// port the testbench feeds (`'X'` and `'U'` elements) or a forced signal, or has a metavalue
 /// literal, keeps its lowered code and maps (hand-checked counts: an unmapped metavalue counts as
-/// neither 1 nor 0), with every start fill, on every tier and under `--cycle`. (`mh`, a compare
-/// with `'H'`, is left out: the two modes read that literal differently today.)
+/// neither 1 nor 0), with every start fill, on every tier and under `--cycle`. Compares with
+/// `'L'` and `'H'` are in `hlcmp.vhd`.
 #[test]
 fn copies_of_clean_signals_run_in_the_kernel_and_others_map() {
     let dir = tempdir("twostate-cleancopy");
@@ -767,4 +767,55 @@ fn two_state_names_inputs_nothing_drives() {
         // Cycle mode keeps its own summary line.
         assert!(!run(&["--cycle", "--two-state"]).contains(line));
     }
+}
+
+/// #1215: an `'L'` or `'H'` literal a two-state value is compared with is `0` or `1` (A65), in
+/// `=`, `/=`, `?=`, `?/=`, `case` (a `'H'` choice before `'1'` wins, as `"HH"` before `"11"`)
+/// and selected assignments, on scalars, elements and vectors of widths 1 to 128, in a function
+/// of the architecture and through a named constant; metavalues keep their meaning (`"HX"`). The
+/// same counts in both modes, on every tier, with every start fill, with the region holding all
+/// but the testbench; without the option the literals keep their nine-valued meaning.
+#[test]
+fn l_and_h_literals_compare_as_0_and_1_in_both_modes() {
+    let dir = tempdir("twostate-hlcmp");
+    analyze(&dir, "hlcmp.vhd");
+    const TWO: &str = "o=8,8,8,8,4,8,8,4,8,4,4,8,8,8,8,8,0,4,4, w=8,8,8,8,8,8,8,8,8,8, top=16";
+    const UNSET1: &str = "o=8,8,8,8,4,8,8,4,8,4,4,8,8,8,8,8,16,4,4, w=8,8,8,8,8,8,8,8,8,8, top=16";
+    const NINE: &str = "o=0,0,0,16,0,0,16,0,0,0,0,8,8,8,0,0,0,0,0, w=0,0,0,0,0,0,0,0,0,0, top=16";
+    let run = |flags: &[&str]| {
+        let mut args = vec!["run", "--work=work:lib"];
+        args.extend(flags);
+        args.push("hlcmp");
+        let o = yavs(&dir, &args);
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{args:?}: {out}{err}");
+        (out, err)
+    };
+    for t in tiers() {
+        let (out, _) = run(&t);
+        assert!(out.contains(NINE), "{t:?}: {out}");
+        for scope in ["--two-state", "--two-state=hlcmp"] {
+            for (fill, want) in [
+                (None, TWO),
+                (Some("--init-x=1"), TWO),
+                (Some("--init-unset=1"), UNSET1),
+            ] {
+                for cycle in [None, Some("--cycle")] {
+                    let mut flags = vec![scope];
+                    flags.extend(&t);
+                    flags.extend(fill);
+                    flags.extend(cycle);
+                    let (out, _) = run(&flags);
+                    assert!(out.contains(want), "{flags:?}: {out}");
+                }
+            }
+        }
+    }
+    // Every process but the testbench's is in the region: the counts above are its own.
+    let (_, err) = run(&["--cycle", "--two-state", "--cycle-report"]);
+    assert!(
+        err.contains("cycle mode: 33 of 34 processes run cycle-based"),
+        "{err}"
+    );
 }

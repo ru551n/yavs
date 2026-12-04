@@ -320,9 +320,12 @@ impl Elaborated {
                 crate::ProcSrc::Lit(v) => (v.iter())
                     .all(|c| matches!(c, yavs_logic::StdULogic::Zero | yavs_logic::StdULogic::One)),
             };
-            // A set of codes: on `0` and `1` alike for `'L'` and `'H'`, which two-state code reads
-            // as `0` and `1`.
-            let mask_ok = |m: u16| (m >> 6 & 1 <= m >> 2 & 1) && (m >> 7 & 1 <= m >> 3 & 1);
+            // A set of codes (`= c`, `??`: few codes; `/= c`: all but one) whose answer on `0` and
+            // `1` does not change when its `'L'` and `'H'` read as `0` and `1` (A65).
+            let mask_ok = |m: u16| {
+                let (lo, hl) = (m >> 2 & 3, m >> 6 & 3);
+                (if m.count_ones() > 4 { lo & hl } else { lo | hl }) == lo
+            };
             let opnd_ok = |o: &crate::ProcOpnd| match o {
                 crate::ProcOpnd::Src(x) => src_ok(x),
                 crate::ProcOpnd::Node(_) => true,

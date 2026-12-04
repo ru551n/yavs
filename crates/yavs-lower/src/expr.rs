@@ -529,9 +529,15 @@ impl<'a> Fx<'a, '_> {
             return Ok(v);
         }
         let dash = self.two_dash.contains(&id);
-        // A metavalue literal compared with a two-state value is never equal to it (A74).
-        if folded.is_some() && self.two_cmp.contains(&id) {
-            return Ok(v);
+        // A metavalue literal compared with a two-state value is never equal to it (A74); `'L'`
+        // and `'H'` compare as `0` and `1` (A65), as the region compares them.
+        if let Some(c) = folded
+            && self.two_cmp.contains(&id)
+        {
+            return match two_hl(c) {
+                Some(m) if scalar || flat => self.konst(&m, e.subtype, span),
+                _ => Ok(v),
+            };
         }
         let splat = matches!(&e.kind, ExprKind::Aggregate { assocs, .. }
             if matches!(&assocs[..], [a] if self.two_splat.contains(&a.value)));
@@ -8124,6 +8130,32 @@ fn clean01(c: &ConstValue) -> bool {
         },
         ConstValue::Record(f) => f.iter().all(clean01),
         _ => true,
+    }
+}
+
+/// `--two-state`: the `std_ulogic` constant `c` with `'L'` as `'0'` and `'H'` as `'1'`; `None`
+/// when it holds neither.
+fn two_hl(c: &ConstValue) -> Option<ConstValue> {
+    let hl = |p: u8| if matches!(p, 6 | 7) { p - 4 } else { p };
+    match c {
+        ConstValue::Enum(p @ (6 | 7)) => Some(ConstValue::Enum(p - 4)),
+        ConstValue::Array(a) => {
+            let elems = match &a.elems {
+                Elems::Bytes(b) if b.iter().any(|x| matches!(x, 6 | 7)) => {
+                    Elems::Bytes(b.iter().map(|&x| hl(x)).collect())
+                }
+                Elems::Runs(r) if r.iter().any(|(_, v)| two_hl(v).is_some()) => Elems::Runs(
+                    r.iter()
+                        .map(|(n, v)| (*n, two_hl(v).unwrap_or_else(|| v.clone())))
+                        .collect(),
+                ),
+                _ => return None,
+            };
+            let mut a = a.clone();
+            a.elems = elems;
+            Some(ConstValue::Array(a))
+        }
+        _ => None,
     }
 }
 

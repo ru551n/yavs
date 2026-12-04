@@ -321,6 +321,24 @@ impl Fx<'_, '_> {
                 }
             }
         }
+        // `--two-state`: `'L'` and `'H'` choices take `0` and `1` (A65), the first choice in
+        // source order that names the value either way wins, as in the region.
+        if self.two && db.is_std_ulogic(db.base(db.exprs[expr].subtype)) {
+            for c in [2, 3] {
+                let hit = |&(lo, hi, _): &(i64, i64, BlockId)| {
+                    (lo..=hi).contains(&c) || (lo..=hi).contains(&(c + 4))
+                };
+                let Some(&(_, _, b)) = arms.iter().find(|a| hit(a)) else {
+                    continue;
+                };
+                arms = arms
+                    .into_iter()
+                    .flat_map(|(lo, hi, x)| [(lo, hi.min(c - 1), x), (lo.max(c + 1), hi, x)])
+                    .filter(|&(lo, hi, _)| lo <= hi)
+                    .collect();
+                arms.push((c, c, b));
+            }
+        }
         let missing = default.is_none();
         let default = default.unwrap_or_else(|| self.block());
         arms.sort_by_key(|a| a.0);
@@ -488,6 +506,12 @@ impl Fx<'_, '_> {
                             }
                             codes.extend(std::iter::repeat_n(x as u8 + bias, *n as usize));
                         }
+                    }
+                }
+                // `--two-state`: `'L'` and `'H'` choices are `0` and `1` (A65).
+                if self.two {
+                    for c in codes.iter_mut().filter(|c| matches!(c, 6 | 7)) {
+                        *c -= 4;
                     }
                 }
                 let n = codes.len() as i64;

@@ -302,6 +302,11 @@ fn clock_copies(db: &Db, e: &Elaborated) -> Copies {
     for cp in &e.nets.conv_ports {
         sourced.extend(cp.formal.iter().chain(&cp.actual).map(|x| x.0));
     }
+    // The drivers of each leaf: a scan of all of them per element was quadratic in the design.
+    let mut by_leaf: BTreeMap<LeafId, Vec<_>> = BTreeMap::new();
+    for d in &e.nets.drivers {
+        by_leaf.entry(d.leaf).or_default().push(d);
+    }
     let mut map = Copies::new();
     for (pi, p) in e.procs.iter().enumerate() {
         let StmtKind::ConcSignalAssign {
@@ -389,13 +394,22 @@ fn clock_copies(db: &Db, e: &Elaborated) -> Copies {
         // Every element of the target exactly once, driven by this process alone.
         if pairs.len() != t.len()
             || pairs.iter().any(|(x, _)| {
-                sourced.contains(&x.0)
-                    || (e.nets.drivers.iter()).any(|d| {
-                        d.leaf == x.0
-                            && d.range.offset <= x.1
-                            && x.1 < d.range.end()
-                            && d.proc.index() != pi
-                    })
+                let other = |l: LeafId, at: u32, end: u32, p: usize| {
+                    l == x.0 && at <= x.1 && x.1 < end && p != pi
+                };
+                let hit = (by_leaf.get(&x.0).into_iter().flatten())
+                    .any(|d| other(d.leaf, d.range.offset, d.range.end(), d.proc.index()));
+                // Debug builds: the index answers as a scan of every driver does.
+                debug_assert_eq!(
+                    hit,
+                    (e.nets.drivers.iter()).any(|d| other(
+                        d.leaf,
+                        d.range.offset,
+                        d.range.end(),
+                        d.proc.index()
+                    ))
+                );
+                sourced.contains(&x.0) || hit
             })
         {
             continue;

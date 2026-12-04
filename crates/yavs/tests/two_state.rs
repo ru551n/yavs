@@ -515,10 +515,12 @@ fn signals_driven_in_parts_or_from_clean_constants_read_right() {
     }
 }
 
-/// A concurrent copy of a signal that holds only `0` and `1` (a register, another such copy)
-/// runs in the kernel; one of a port the testbench feeds (`'X'` and `'U'` elements) or of a forced
-/// signal keeps its lowered code and maps what it reads (hand-checked counts: an unmapped
-/// metavalue counts as neither 1 nor 0), with every start fill, on every tier and under `--cycle`.
+/// A concurrent copy, gate, conditional or expression of signals that hold only `0` and `1` (a
+/// register, another such copy) with literals `0` and `1` runs in the kernel; one that reads a
+/// port the testbench feeds (`'X'` and `'U'` elements) or a forced signal, or has a metavalue
+/// literal, keeps its lowered code and maps (hand-checked counts: an unmapped metavalue counts as
+/// neither 1 nor 0), with every start fill, on every tier and under `--cycle`. (`mh`, a compare
+/// with `'H'`, is left out: the two modes read that literal differently today.)
 #[test]
 fn copies_of_clean_signals_run_in_the_kernel_and_others_map() {
     let dir = tempdir("twostate-cleancopy");
@@ -526,9 +528,27 @@ fn copies_of_clean_signals_run_in_the_kernel_and_others_map() {
     for t in tiers() {
         for scope in ["--two-state", "--two-state=cleancopy.dut"] {
             for (fill, want) in [
-                (None, "ok=1006 chain=1006 pin=808 forced=1303"),
-                (Some("--init-x=1"), "ok=1006 chain=1006 pin=808 forced=1303"),
-                (Some("--init-unset=1"), "ok=610 chain=610 pin=808 forced=907"),
+                (
+                    None,
+                    [
+                        "ok=1311 chain=1311 pin=1212 forced=1905 gate=1311 gpin=618 mux=1311 mlit=1410 ",
+                        " prog=1212 ppin=1509",
+                    ],
+                ),
+                (
+                    Some("--init-x=1"),
+                    [
+                        "ok=1311 chain=1311 pin=1212 forced=1905 gate=1311 gpin=618 mux=1311 mlit=816 ",
+                        " prog=1212 ppin=1509",
+                    ],
+                ),
+                (
+                    Some("--init-unset=1"),
+                    [
+                        "ok=1113 chain=1113 pin=1212 forced=1509 gate=1113 gpin=618 mux=1113 mlit=1311 ",
+                        " prog=1212 ppin=1509",
+                    ],
+                ),
             ] {
                 for cycle in [None, Some("--cycle")] {
                     let mut args = vec!["run", "--work=work:lib", scope];
@@ -539,7 +559,7 @@ fn copies_of_clean_signals_run_in_the_kernel_and_others_map() {
                     let o = yavs(&dir, &args);
                     let out = String::from_utf8_lossy(&o.stdout);
                     assert!(
-                        o.status.success() && out.contains(want),
+                        o.status.success() && want.iter().all(|w| out.contains(w)),
                         "{args:?}: {out}{}",
                         String::from_utf8_lossy(&o.stderr)
                     );

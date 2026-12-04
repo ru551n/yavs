@@ -309,14 +309,27 @@ impl Elaborated {
             // A plain signal copy runs in the kernel when no one observes its activations
             // (statement counters, a debugger, foreign callbacks).
             // `--two-state`: not in its scope, where the lowered code maps what it reads, unless
-            // a copy reads only leaves that hold `0` and `1` (`two_ok`).
+            // it reads only leaves that hold `0` and `1` (`two_ok`) and its literals are `0` and
+            // `1`: then the kernel computes what the lowered code would.
             let observed = !(cfg.edge_triggers && counters_off);
             let native = !observed && !self.two_in(p.scope);
-            let clean = |src: &[(crate::LeafId, Range)]| {
-                (src.iter()).all(|(l, _)| self.two_ok.get(l.index()) == Some(&true))
+            let leaf_ok = |l: crate::LeafId| self.two_ok.get(l.index()) == Some(&true);
+            let clean = |src: &[(crate::LeafId, Range)]| src.iter().all(|(l, _)| leaf_ok(*l));
+            let src_ok = |x: &crate::ProcSrc| match x {
+                crate::ProcSrc::Sig(l, _) => leaf_ok(*l),
+                crate::ProcSrc::Lit(v) => (v.iter())
+                    .all(|c| matches!(c, yavs_logic::StdULogic::Zero | yavs_logic::StdULogic::One)),
             };
+            // A set of codes: on `0` and `1` alike for `'L'` and `'H'`, which two-state code reads
+            // as `0` and `1`.
+            let mask_ok = |m: u16| (m >> 6 & 1 <= m >> 2 & 1) && (m >> 7 & 1 <= m >> 3 & 1);
+            let opnd_ok = |o: &crate::ProcOpnd| match o {
+                crate::ProcOpnd::Src(x) => src_ok(x),
+                crate::ProcOpnd::Node(_) => true,
+            };
+            let two_native = !observed && self.two_in(p.scope);
             let copy = (p.copy.as_ref())
-                .filter(|src| native || !observed && clean(src))
+                .filter(|src| native || two_native && clean(src))
                 .and_then(|src| {
                     (src.iter().zip(p.lsps.first()?))
                         .map(|(&(sl, sr), &(k, dl, dr))| {
@@ -354,7 +367,9 @@ impl Elaborated {
             let gate = p
                 .gate
                 .as_ref()
-                .filter(|_| native && toggle.is_none())
+                .filter(|g| {
+                    (native || two_native && src_ok(&g.a) && src_ok(&g.b)) && toggle.is_none()
+                })
                 .and_then(|g| {
                     let time = yavs_kernel::Time::from_vhdl(g.delay).ok()?;
                     let (k, dl, dr) = *p.lsps.first()?.first()?;
@@ -371,87 +386,109 @@ impl Elaborated {
                     ))
                 });
             // And a conditional `y <= a when c else b;`.
-            let mux = p.mux.as_ref().filter(|_| native).and_then(|m| {
-                let delay = |t| yavs_kernel::Time::from_vhdl(t).ok();
-                let parts = (p.lsps.first()?.iter().enumerate())
-                    .map(|(i, &(k, dl, dr))| {
-                        Some(yavs_kernel::MuxPart {
-                            elem: nets.leaf(dl).ty.elem,
-                            arms: [src(m.srcs[0].get(i)?), src(m.srcs[1].get(i)?)],
-                            driver: *ds.get(p.drivers.iter().position(|&x| x == k)?)?,
-                            dst: nets.kpart(dl, dr).1,
-                        })
-                    })
-                    .collect::<Option<Vec<_>>>()?;
+            let mux_ok = |m: &crate::ProcMux| {
                 let cond = match &m.cond {
-                    crate::ProcCond::Mask((l, r), mask) => yavs_kernel::Cond::Mask {
-                        sig: nets.kref(*l, *r),
-                        mask: *mask,
-                    },
-                    crate::ProcCond::Eq { a, b, len, ne } => yavs_kernel::Cond::Eq {
-                        a: src(a),
-                        b: src(b),
-                        len: *len,
-                        ne: *ne,
-                    },
+                    crate::ProcCond::Mask((l, _), mask) => leaf_ok(*l) && mask_ok(*mask),
+                    crate::ProcCond::Eq { a, b, .. } => src_ok(a) && src_ok(b),
                 };
-                Some(yavs_kernel::MuxProcess::new(
-                    cond,
-                    parts,
-                    [delay(m.delay[0])?, delay(m.delay[1])?],
-                    mode(m.transport),
-                ))
-            });
-            // And an expression tree or a chain of conditional arms.
-            let prog = p.prog.as_ref().filter(|_| native).and_then(|g| {
-                let delay = |t| yavs_kernel::Time::from_vhdl(t).ok();
-                let opnd = |o: &crate::ProcOpnd| match o {
-                    crate::ProcOpnd::Src(x) => yavs_kernel::Opnd::Src(src(x)),
-                    crate::ProcOpnd::Node(i) => yavs_kernel::Opnd::Node(*i),
-                };
-                let nodes = (g.nodes.iter())
-                    .map(|n| yavs_kernel::ProgNode {
-                        op: match &n.op {
-                            crate::ProcOp::Gate(gate, a, b) => {
-                                yavs_kernel::ProgOp::Gate(*gate, opnd(a), opnd(b))
-                            }
-                            crate::ProcOp::Mask(l, r, mask) => {
-                                yavs_kernel::ProgOp::Mask(nets.kref(*l, *r), *mask)
-                            }
-                            crate::ProcOp::Bytes(l, r, bytes, ne) => {
-                                yavs_kernel::ProgOp::Bytes(nets.kref(*l, *r), bytes.clone(), *ne)
-                            }
+                cond && m.srcs.iter().flatten().all(src_ok)
+            };
+            let mux = (p.mux.as_ref())
+                .filter(|m| native || two_native && mux_ok(m))
+                .and_then(|m| {
+                    let delay = |t| yavs_kernel::Time::from_vhdl(t).ok();
+                    let parts = (p.lsps.first()?.iter().enumerate())
+                        .map(|(i, &(k, dl, dr))| {
+                            Some(yavs_kernel::MuxPart {
+                                elem: nets.leaf(dl).ty.elem,
+                                arms: [src(m.srcs[0].get(i)?), src(m.srcs[1].get(i)?)],
+                                driver: *ds.get(p.drivers.iter().position(|&x| x == k)?)?,
+                                dst: nets.kpart(dl, dr).1,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let cond = match &m.cond {
+                        crate::ProcCond::Mask((l, r), mask) => yavs_kernel::Cond::Mask {
+                            sig: nets.kref(*l, *r),
+                            mask: *mask,
                         },
-                        len: n.len,
-                    })
-                    .collect();
-                let arms = (g.arms.iter())
-                    .map(|a| {
-                        Some(yavs_kernel::ProgArm {
-                            cond: a.cond.as_ref().map(opnd),
-                            cond_nodes: a.cond_nodes.clone(),
-                            vals: a.vals.iter().map(opnd).collect(),
-                            val_nodes: a.val_nodes.clone(),
-                            delay: delay(a.delay)?,
+                        crate::ProcCond::Eq { a, b, len, ne } => yavs_kernel::Cond::Eq {
+                            a: src(a),
+                            b: src(b),
+                            len: *len,
+                            ne: *ne,
+                        },
+                    };
+                    Some(yavs_kernel::MuxProcess::new(
+                        cond,
+                        parts,
+                        [delay(m.delay[0])?, delay(m.delay[1])?],
+                        mode(m.transport),
+                    ))
+                });
+            // And an expression tree or a chain of conditional arms.
+            let prog_ok = |g: &crate::ProcProg| {
+                (g.nodes.iter()).all(|n| match &n.op {
+                    crate::ProcOp::Gate(_, a, b) => opnd_ok(a) && opnd_ok(b),
+                    crate::ProcOp::Mask(l, _, m) => leaf_ok(*l) && mask_ok(*m),
+                    crate::ProcOp::Bytes(l, ..) => leaf_ok(*l),
+                }) && (g.arms.iter()).all(|a| a.cond.iter().chain(&a.vals).all(opnd_ok))
+            };
+            let prog = (p.prog.as_ref())
+                .filter(|g| native || two_native && prog_ok(g))
+                .and_then(|g| {
+                    let delay = |t| yavs_kernel::Time::from_vhdl(t).ok();
+                    let opnd = |o: &crate::ProcOpnd| match o {
+                        crate::ProcOpnd::Src(x) => yavs_kernel::Opnd::Src(src(x)),
+                        crate::ProcOpnd::Node(i) => yavs_kernel::Opnd::Node(*i),
+                    };
+                    let nodes = (g.nodes.iter())
+                        .map(|n| yavs_kernel::ProgNode {
+                            op: match &n.op {
+                                crate::ProcOp::Gate(gate, a, b) => {
+                                    yavs_kernel::ProgOp::Gate(*gate, opnd(a), opnd(b))
+                                }
+                                crate::ProcOp::Mask(l, r, mask) => {
+                                    yavs_kernel::ProgOp::Mask(nets.kref(*l, *r), *mask)
+                                }
+                                crate::ProcOp::Bytes(l, r, bytes, ne) => {
+                                    yavs_kernel::ProgOp::Bytes(
+                                        nets.kref(*l, *r),
+                                        bytes.clone(),
+                                        *ne,
+                                    )
+                                }
+                            },
+                            len: n.len,
                         })
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                let parts = (p.lsps.first()?.iter())
-                    .map(|&(k, dl, dr)| {
-                        Some(yavs_kernel::ProgPart {
-                            elem: nets.leaf(dl).ty.elem,
-                            driver: *ds.get(p.drivers.iter().position(|&x| x == k)?)?,
-                            dst: nets.kpart(dl, dr).1,
+                        .collect();
+                    let arms = (g.arms.iter())
+                        .map(|a| {
+                            Some(yavs_kernel::ProgArm {
+                                cond: a.cond.as_ref().map(opnd),
+                                cond_nodes: a.cond_nodes.clone(),
+                                vals: a.vals.iter().map(opnd).collect(),
+                                val_nodes: a.val_nodes.clone(),
+                                delay: delay(a.delay)?,
+                            })
                         })
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(yavs_kernel::ProgProcess::new(
-                    nodes,
-                    arms,
-                    parts,
-                    mode(g.transport),
-                ))
-            });
+                        .collect::<Option<Vec<_>>>()?;
+                    let parts = (p.lsps.first()?.iter())
+                        .map(|&(k, dl, dr)| {
+                            Some(yavs_kernel::ProgPart {
+                                elem: nets.leaf(dl).ty.elem,
+                                driver: *ds.get(p.drivers.iter().position(|&x| x == k)?)?,
+                                dst: nets.kpart(dl, dr).1,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(yavs_kernel::ProgProcess::new(
+                        nodes,
+                        arms,
+                        parts,
+                        mode(g.transport),
+                    ))
+                });
             let proc: Box<dyn Process> = match (copy, toggle, gate, mux) {
                 (Some(parts), ..) => Box::new(yavs_kernel::CopyProcess::new(parts)),
                 (None, Some(t), ..) => Box::new(t),

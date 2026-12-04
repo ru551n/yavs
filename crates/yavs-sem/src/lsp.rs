@@ -828,15 +828,26 @@ impl Db {
     }
 
     /// [`Db::collect_drivers`] of the statements `pick` names.
-    fn drivers_in(&self, body: &[StmtId], out: &mut Vec<Lsp>, pick: Pick) {
+    fn drivers_in(&self, body: &[StmtId], out: &mut Vec<Lsp>, pick: Pick<'_>) {
         for &s in body {
             match &self.stmts[s].kind {
                 StmtKind::SignalAssign { target, rhs, .. }
                 | StmtKind::ConcSignalAssign { target, rhs, .. }
-                    if pick == Pick::All
-                        || (pick == Pick::Z
-                            && self.resolved_target(target.expr)
-                            && self.may_drive_z(rhs)) =>
+                    if match pick {
+                        Pick::All => true,
+                        Pick::Calls => false,
+                        Pick::Z(conds) => {
+                            self.resolved_target(target.expr)
+                                && match (self.may_drive_z(rhs), conds) {
+                                    (Zs::Yes, None) => true,
+                                    (Zs::If(cs), Some(c)) => {
+                                        c.borrow_mut().extend(cs);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                        }
+                    } =>
                 {
                     for l in target.lsps.iter() {
                         if !self.is_param(l.root) {
@@ -845,7 +856,7 @@ impl Db {
                     }
                 }
                 StmtKind::ProcCall(c) | StmtKind::ConcProcCall { call: c, .. }
-                    if pick != Pick::Z =>
+                    if !matches!(pick, Pick::Z(_)) =>
                 {
                     self.call_drivers(c, out)
                 }
@@ -856,12 +867,15 @@ impl Db {
     }
 
     /// `--two-state`: the drivers of process or concurrent statement `s` (as its
-    /// `ProcessInfo::drivers`), those of them through procedure calls, and those of a waveform
-    /// that may hold `'Z'`, which two-state code keeps on a resolved signal (A71). `None` for
-    /// another statement.
-    pub fn two_drivers(&self, s: StmtId) -> Option<[Vec<Lsp>; 3]> {
-        let mut out: [Vec<Lsp>; 3] = Default::default();
-        for (o, pick) in out.iter_mut().zip([Pick::All, Pick::Calls, Pick::Z]) {
+    /// `ProcessInfo::drivers`), those of them through procedure calls, those of a waveform that
+    /// may hold `'Z'`, which two-state code keeps on a resolved signal (A71), and those of a
+    /// waveform that holds one only if one of the constants of the last list does (a value
+    /// elaboration knows). `None` for another statement.
+    pub fn two_drivers(&self, s: StmtId) -> Option<([Vec<Lsp>; 4], Vec<DeclId>)> {
+        let mut out: [Vec<Lsp>; 4] = Default::default();
+        let conds = std::cell::RefCell::new(Vec::new());
+        let picks = [Pick::All, Pick::Calls, Pick::Z(None), Pick::Z(Some(&conds))];
+        for (o, pick) in out.iter_mut().zip(picks) {
             match &self.stmts[s].kind {
                 StmtKind::Process { scope, body, .. } => {
                     self.drivers_in(body, o, pick);
@@ -878,7 +892,10 @@ impl Db {
                 _ => return None,
             }
         }
-        Some(out)
+        let mut conds = conds.into_inner();
+        conds.sort_unstable();
+        conds.dedup();
+        Some((out, conds))
     }
 
     /// Whether target `x` or a prefix of it has a resolved subtype: two-state code keeps the
@@ -900,40 +917,56 @@ impl Db {
     /// Whether two-state code driving `rhs` onto a resolved signal may drive `'Z'`: a value
     /// whose `'Z'` it keeps (`two_keep_z` in the lowering: a folded value, a constant, the
     /// elements of an aggregate, qualified or conditional value) holds one, or may.
-    fn may_drive_z(&self, rhs: &Rhs<Waveform>) -> bool {
-        let wave = |w: &Waveform| match w {
-            Waveform::Elements(es) => es.iter().any(|e| e.value.is_none_or(|x| self.may_be_z(x))),
-            Waveform::Unaffected => false,
+    fn may_drive_z(&self, rhs: &Rhs<Waveform>) -> Zs {
+        let mut all = Zs::No;
+        let waves: Vec<&Waveform> = match rhs {
+            Rhs::Simple(w) => vec![w],
+            Rhs::Conditional(c) => c.iter().map(|(w, _)| w).collect(),
+            Rhs::Selected { alts, .. } => alts.iter().map(|(w, _)| w).collect(),
         };
-        match rhs {
-            Rhs::Simple(w) => wave(w),
-            Rhs::Conditional(c) => c.iter().any(|(w, _)| wave(w)),
-            Rhs::Selected { alts, .. } => alts.iter().any(|(w, _)| wave(w)),
+        for w in waves {
+            if let Waveform::Elements(es) = w {
+                for e in es {
+                    all = all.or(e.value.map_or(Zs::Yes, |x| self.z_of(x)));
+                }
+            }
         }
+        all
     }
 
-    fn may_be_z(&self, x: ExprId) -> bool {
-        let mut todo = vec![x];
-        while let Some(x) = todo.pop() {
+    /// Whether value `x` of two-state code may hold `'Z'` ([`Db::may_drive_z`]). A constant's
+    /// initializer is followed through literals, aggregates and other constants; anything else in
+    /// it (a call, a generic) comes from elaboration, so the constant that holds it decides.
+    fn z_of(&self, x: ExprId) -> Zs {
+        // `(expr, the constant whose initializer holds it)`.
+        let mut todo = vec![(x, None)];
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Zs::No;
+        while let Some((x, root)) = todo.pop() {
             let e = &self.exprs[x];
             if let Some(c) = e.value {
                 if holds_z(&self.consts[c]) {
-                    return true;
+                    return Zs::Yes;
                 }
                 continue;
             }
+            // Not known before elaboration: what `root` holds there decides.
+            let unknown = |out: Zs| root.map(|d| out.or(Zs::If(vec![d])));
             match &e.kind {
-                ExprKind::Const(c) if holds_z(&self.consts[*c]) => return true,
+                ExprKind::Const(c) if holds_z(&self.consts[*c]) => return Zs::Yes,
                 ExprKind::Const(_) => {}
-                ExprKind::Aggregate { assocs, .. } => todo.extend(assocs.iter().map(|a| a.value)),
-                ExprKind::Qualified { operand, .. } => todo.push(*operand),
-                ExprKind::Conditional { alts } => todo.extend(alts.iter().map(|a| a.0)),
+                ExprKind::Aggregate { assocs, .. } => {
+                    todo.extend(assocs.iter().map(|a| (a.value, root)))
+                }
+                ExprKind::Qualified { operand, .. } => todo.push((*operand, root)),
+                ExprKind::Conditional { alts } => todo.extend(alts.iter().map(|a| (a.0, root))),
                 // Values two-state code computed, or read from outside and mapped.
                 ExprKind::Call { .. }
                 | ExprKind::Conv { .. }
                 | ExprKind::ImplicitConv { .. }
                 | ExprKind::Attr { .. }
-                | ExprKind::Deref { .. } => {}
+                | ExprKind::Deref { .. }
+                    if root.is_none() => {}
                 ExprKind::Obj(_)
                 | ExprKind::Index { .. }
                 | ExprKind::Slice { .. }
@@ -948,17 +981,38 @@ impl Db {
                     // A constant keeps its literal's `'Z'`; signals and variables hold 0/1.
                     match &self.exprs[p].kind {
                         ExprKind::Obj(d) => match &self.decls[*d].kind {
-                            DeclKind::Object(o) if o.class != ObjClass::Constant => {}
-                            _ => return true,
+                            DeclKind::Object(o)
+                                if o.class != ObjClass::Constant && root.is_none() => {}
+                            DeclKind::Object(o)
+                                if o.class == ObjClass::Constant
+                                    && o.role == ObjRole::Plain
+                                    && o.default.is_some() =>
+                            {
+                                if let Some(v) = o.default
+                                    && seen.insert(v)
+                                {
+                                    todo.push((v, root.or(Some(*d))));
+                                }
+                            }
+                            _ => match unknown(out) {
+                                Some(o) => out = o,
+                                None => return Zs::Yes,
+                            },
                         },
-                        ExprKind::Call { .. } | ExprKind::Deref { .. } => {}
-                        _ => return true,
+                        ExprKind::Call { .. } | ExprKind::Deref { .. } if root.is_none() => {}
+                        _ => match unknown(out) {
+                            Some(o) => out = o,
+                            None => return Zs::Yes,
+                        },
                     }
                 }
-                _ => return true,
+                _ => match unknown(out) {
+                    Some(o) => out = o,
+                    None => return Zs::Yes,
+                },
             }
         }
-        false
+        out
     }
 
     fn call_drivers(&self, c: &Call, out: &mut Vec<Lsp>) {
@@ -1006,7 +1060,7 @@ impl Db {
     /// Drivers in the bodies of subprograms declared in `scope` (and in their
     /// nested regions): a process drives what procedures declared inside it
     /// assign (14.7.2).
-    fn scope_subprogram_drivers(&self, scope: ScopeId, out: &mut Vec<Lsp>, pick: Pick) {
+    fn scope_subprogram_drivers(&self, scope: ScopeId, out: &mut Vec<Lsp>, pick: Pick<'_>) {
         for &d in &self.scopes[scope].order {
             // With the methods of a protected type; without uninstantiated subprograms, which
             // never run (#1096, #1097).
@@ -2164,17 +2218,39 @@ struct Source {
 }
 
 /// Which statements [`Db::drivers_in`] takes drivers from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pick {
+#[derive(Clone, Copy)]
+enum Pick<'a> {
     All,
     /// Procedure calls only.
     Calls,
-    /// Signal assignments that may drive `'Z'` (`Db::may_drive_z`) only.
-    Z,
+    /// Signal assignments that may drive `'Z'` (`Db::may_drive_z`) only; with the list, those
+    /// that do only if a constant does, whose constants it gathers.
+    Z(Option<&'a std::cell::RefCell<Vec<DeclId>>>),
+}
+
+/// Whether a value may hold `'Z'`: no, only if one of these constants does, or maybe.
+enum Zs {
+    No,
+    If(Vec<DeclId>),
+    Yes,
+}
+
+impl Zs {
+    fn or(self, o: Zs) -> Zs {
+        match (self, o) {
+            (Zs::Yes, _) | (_, Zs::Yes) => Zs::Yes,
+            (Zs::If(mut a), Zs::If(b)) => {
+                a.extend(b);
+                Zs::If(a)
+            }
+            (Zs::If(a), Zs::No) | (Zs::No, Zs::If(a)) => Zs::If(a),
+            (Zs::No, Zs::No) => Zs::No,
+        }
+    }
 }
 
 /// Whether constant `c` holds a `'Z'` (position 4; of another enumeration type too).
-fn holds_z(c: &crate::stat::ConstValue) -> bool {
+pub fn holds_z(c: &crate::stat::ConstValue) -> bool {
     use crate::stat::{ConstValue, Elems};
     match c {
         ConstValue::Enum(p) => *p == 4,

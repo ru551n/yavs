@@ -190,6 +190,22 @@ pub fn lit_rec_mapped_total() -> u64 {
     LIT_REC_MAPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static TWO_MAP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A call of `yavs.two.map` (a composite read from outside two-state code mapped), counted under
+/// `YAVS_COUNTERS`: the work counter `two_map_calls`.
+#[inline]
+pub(crate) fn two_map_call() {
+    if ieee_on() {
+        TWO_MAP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The calls [`two_map_call`] counted so far.
+pub fn two_map_calls_total() -> u64 {
+    TWO_MAP_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The elements [`implicit_elems`] counted so far.
 pub fn implicit_elems_total() -> u64 {
     IMPLICIT_ELEMS.load(std::sync::atomic::Ordering::Relaxed)

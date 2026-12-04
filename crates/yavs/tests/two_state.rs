@@ -470,6 +470,51 @@ fn signals_four_state_code_drives_are_read_with_a_map() {
     }
 }
 
+/// Resolved signals whose elements several processes drive one each (a generate loop, an out
+/// port), and records driven field by field from reset constants made of other constants, calls
+/// and generics that hold no `'Z'`, are read without a map; an element driven twice, an out port
+/// with a metavalue default, a force, a `'Z'` through an alias, a partial aggregate, an element of
+/// another constant, a function's result or one instance's generic still map (hand-checked
+/// counts; a map dropped for any of them changes `two`, `port`, `forced`, `alias`, `pa`, `rz`,
+/// `rf` or `gz`), with every start fill, on every tier and under `--cycle`.
+#[test]
+fn signals_driven_in_parts_or_from_clean_constants_read_right() {
+    let dir = tempdir("twostate-cleanpart");
+    analyze(&dir, "cleanpart.vhd");
+    let base = "ok=412 two=709 port=1303 forced=808 alias=412 rok=1109 rz=1109 rf=1109";
+    for t in tiers() {
+        for scope in ["--two-state", "--two-state=cleanpart.dut"] {
+            for fill in [None, Some("--init-x=1"), Some("--init-unset=1")] {
+                // The found scope leaves the process that assigns a `'Z'` out (A78), and with it
+                // the `--init-x` bits of `K_X`.
+                let want = match fill {
+                    Some("--init-unset=1") => "ok=16 two=412 port=1303 forced=808 alias=412 \
+                        rok=614 rz=614 rf=614 rx=1208 pa=317 g1=16 gz=313"
+                        .to_string(),
+                    Some(_) if scope != "--two-state" => {
+                        format!("{base} rx=812 pa=812 g1=412 gz=709")
+                    }
+                    _ => format!("{base} rx=1703 pa=812 g1=412 gz=709"),
+                };
+                for cycle in [None, Some("--cycle")] {
+                    let mut args = vec!["run", "--work=work:lib", scope];
+                    args.extend(&t);
+                    args.extend(fill);
+                    args.extend(cycle);
+                    args.push("cleanpart");
+                    let o = yavs(&dir, &args);
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    assert!(
+                        o.status.success() && out.contains(&want),
+                        "{args:?}: {out}{}",
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// #1203: the metavalues of a record constant's literal take their `--init-x` bits under
 /// `--two-state`, as a vector constant's do: read whole, by field, by element in a loop, by a
 /// scalar field, of a record and of an array of records, the same bits in both modes on every

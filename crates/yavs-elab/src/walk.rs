@@ -769,6 +769,12 @@ pub(crate) fn elaborate(
     } else {
         Default::default()
     };
+    // `--two-state`: the constants a `'Z'` driven onto a resolved signal may come from.
+    let two_vals = if e.cfg.two_state.is_some() && !values {
+        yavs_interp::capture_elab_reports(|| e.two_constants()).0
+    } else {
+        Default::default()
+    };
     let region_calls = if values {
         e.process_calls()
     } else {
@@ -798,6 +804,7 @@ pub(crate) fn elaborate(
         model_vals: e.m.vals,
         pkg_vals: std::mem::take(&mut e.m.pkg),
         region_vals,
+        two_vals,
         region_ranges,
         region_calls,
         generic_reads: reads,
@@ -934,6 +941,7 @@ impl Elab<'_> {
             model_vals: take(&mut self.m.vals),
             pkg_vals: Default::default(),
             region_vals: Default::default(),
+            two_vals: Default::default(),
             region_ranges: Default::default(),
             region_calls: Default::default(),
             generic_reads: Default::default(),
@@ -1924,6 +1932,39 @@ impl Elab<'_> {
             ranges.clear();
         }
         (out, ranges)
+    }
+
+    /// `--two-state`: per process of its scope, the values of the constants whose `'Z'` it may
+    /// drive onto a resolved signal (`Db::two_drivers`), so that `Elaborated::two_clean` can tell
+    /// whether they hold one. Evaluated apart from the model, as `region_values` does.
+    fn two_constants(&mut self) -> HashMap<(ScopeId, DeclId), Val> {
+        let db: &Db = self.db;
+        let (vals, pkg) = (self.m.vals.clone(), self.m.pkg.clone());
+        let mark = self.m.session.mark();
+        let mut out = HashMap::new();
+        let mut conds: HashMap<StmtId, Vec<DeclId>> = HashMap::new();
+        for i in 0..self.procs.len() {
+            let (scope, stmt) = (self.procs[i].scope, self.procs[i].stmt);
+            if !self.scopes.two.get(scope.index()).copied().unwrap_or(false) {
+                continue;
+            }
+            let cs = conds
+                .entry(stmt)
+                .or_insert_with(|| db.two_drivers(stmt).map(|x| x.1).unwrap_or_default());
+            for &c in cs.iter() {
+                let pure = matches!(&db.decls[c].kind, DeclKind::Object(o)
+                    if o.default.is_some_and(|x| !crate::eval::may_call_impure(db, x)));
+                if pure && let Ok(v) = self.m.value_of(db, c, Some(scope), db.decls[c].span) {
+                    out.insert((scope, c), v);
+                }
+            }
+        }
+        self.m.vals = vals;
+        self.m.pkg = pkg;
+        if self.m.session.undo_pure(db, mark).is_err() {
+            out.clear();
+        }
+        out
     }
 
     /// With [`ElabConfig::keep_values`]: the globally static calls of pure functions in the

@@ -624,6 +624,9 @@ pub struct Elaborated {
     /// With [`ElabConfig::keep_values`]: the constants nothing evaluated during elaboration, by
     /// instance scope (`None`: a package's), evaluated apart from the model.
     pub region_vals: std::collections::HashMap<(Option<ScopeId>, yavs_sem::DeclId), Val>,
+    /// `--two-state` without those: the constants a process of its scope may drive a `'Z'` from
+    /// (`Db::two_drivers`), by the process's scope.
+    pub two_vals: std::collections::HashMap<(ScopeId, yavs_sem::DeclId), Val>,
     /// With [`ElabConfig::keep_values`]: the globally static ranges, not locally static, of the
     /// types and subtypes of each instance's regions (a function of generics), evaluated apart
     /// from the model, as [`Elaborated::range`] gives them.

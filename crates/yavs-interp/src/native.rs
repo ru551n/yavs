@@ -1358,6 +1358,7 @@ fn two_map(
     a: &[u64],
 ) -> R<Option<u64>> {
     let ty = ty.ok_or_else(|| ice("yavs.two.map without a type"))?;
+    crate::census::two_map_call();
     let (data, dp) = (targ(a, 0)?, targ(a, 1)?);
     let rt = m.rt.clone();
     let k = ty.index();

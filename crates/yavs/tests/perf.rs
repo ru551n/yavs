@@ -192,6 +192,15 @@ case!(
     &["--two-state"],
     [("ops", Max(32000))]
 );
+// `--two-state`: a register record reset field by field from a constant a function makes, and an
+// array of records a generate loop drives one element each, both resolved, are read whole without a
+// map (181 calls before).
+case!(
+    two_state_partrec,
+    "sum=1670",
+    &["--two-state"],
+    [("two_map_calls", Max(0))]
+);
 // `--two-state --init-x=1`: a record constant with metavalues read at every edge maps once per
 // run (a map per read cost Microwatt three quarters more instructions), the element of the table
 // read by a run-time index too, from a copy of the table made for that read (300 calls before).

@@ -1,0 +1,1 @@
+`--two-state` reads more signals without mapping their values: resolved signals whose elements several processes drive one each (a generate loop, ports of instances), and registers reset from constants that hold no `'Z'`. Processor designs written with register records run close to the speed of the default mode.

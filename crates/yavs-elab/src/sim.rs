@@ -860,8 +860,9 @@ impl Elaborated {
 
     /// `--two-state`: per architecture of a two-state variant, the signals and ports declared in
     /// it that hold only `0` and `1` in every instance of that variant, so two-state code reads
-    /// them without a map. Per leaf: unresolved, or resolved by `resolved` with one driver of
-    /// all its elements and no port edge feeding it; unguarded, not implicit, not an `inout`
+    /// them without a map. Per leaf: unresolved, or resolved by `resolved` with at most one driver
+    /// of each element (one process or several, each driving a part; an element without one keeps
+    /// its start value) and no port edge feeding it; unguarded, not implicit, not an `inout`
     /// port's, a start without a metavalue (`--two-state` starts one without an initial value
     /// at `0`), not forced or released, no source-less value, every driver a process of the
     /// two-state scope (which drives only `0` and `1`) with no start of its own, not through
@@ -894,25 +895,39 @@ impl Elaborated {
                 .all(|c| matches!(c, StdULogic::Zero | StdULogic::One)),
             Value::Bytes(_) => true,
         };
-        // Per leaf: 1 for one driver of all its elements and no port edge feeding it.
-        let mut one = vec![0u8; n.leaves.len()];
+        // Per leaf: the ranges its drivers drive, and whether a port edge feeds it.
+        let mut ranges: Vec<Vec<(u64, u64)>> = vec![Vec::new(); n.leaves.len()];
         for d in &n.drivers {
-            let l = d.leaf.index();
-            let all = d.range.offset == 0 && d.range.len == n.leaves[l].ty.len;
-            one[l] = one[l].saturating_add(if all { 1 } else { 2 });
+            let r = (u64::from(d.range.offset), u64::from(d.range.len));
+            ranges[d.leaf.index()].push(r);
         }
+        let mut fed = vec![false; n.leaves.len()];
         for pe in &n.ports {
-            one[pe.formal.0.index()] = 2;
+            fed[pe.formal.0.index()] = true;
             if pe.mode != PortMode::In {
-                one[pe.actual.0.index()] = 2;
+                fed[pe.actual.0.index()] = true;
             }
         }
-        let mut ok: Vec<bool> = (n.leaves.iter().zip(&one))
-            .map(|(l, &one)| {
+        // No element has two drivers (several processes may drive parts, as a generate loop
+        // does; an element without one keeps its start value) and no port edge feeds the leaf.
+        ranges.iter_mut().for_each(|r| r.sort_unstable());
+        let one = |l: usize| {
+            let mut at = 0;
+            for &(o, len) in &ranges[l] {
+                if o < at {
+                    return false;
+                }
+                at = o + len;
+            }
+            !fed[l]
+        };
+        let mut ok: Vec<bool> = (0..n.leaves.len())
+            .map(|i| {
+                let l = &n.leaves[i];
                 // `resolved` of one value is that value.
                 let res = match l.resolution {
                     None => true,
-                    Some(LeafRes::StdLogic) => one == 1,
+                    Some(LeafRes::StdLogic) => one(i),
                     Some(_) => false,
                 };
                 res && l.guard.is_none() && l.implicit.is_none() && clean_init(&l.init)
@@ -943,7 +958,7 @@ impl Elaborated {
         // value that may hold `'Z'` onto a resolved target (A71).
         let mut named = vec![false; n.drivers.len()];
         let mut dirty = vec![false; n.drivers.len()];
-        let mut lsps: HashMap<yavs_sem::StmtId, Option<[Vec<ObjRoot>; 3]>> = HashMap::new();
+        let mut lsps = HashMap::new();
         for p in &self.procs {
             let info = match &db.stmts[p.stmt].kind {
                 StmtKind::Process { info, .. }
@@ -955,15 +970,26 @@ impl Elaborated {
                 continue;
             }
             let roots = lsps.entry(p.stmt).or_insert_with(|| {
-                let ls = db.two_drivers(p.stmt)?;
-                Some(ls.map(|v| v.into_iter().map(|l| l.root).collect()))
+                let (ls, conds) = db.two_drivers(p.stmt)?;
+                let roots = ls.map(|v| v.into_iter().map(|l| l.root).collect::<Vec<ObjRoot>>());
+                Some((roots, conds))
             });
-            let Some([all, calls, z]) = roots else {
+            let Some(([all, calls, z, zif], conds)) = roots else {
                 continue;
             };
+            // The constants a `'Z'` may come from, as this instance elaborated them.
+            let zc = conds.iter().any(|&c| {
+                (self
+                    .two_vals
+                    .get(&(p.scope, c))
+                    .or_else(|| self.constant(p.scope, c)))
+                .is_none_or(yavs_sem::lsp::holds_z)
+            });
             for (l, ds) in info.drivers.iter().zip(&p.lsps) {
-                let clean =
-                    all.contains(&l.root) && !calls.contains(&l.root) && !z.contains(&l.root);
+                let clean = all.contains(&l.root)
+                    && !calls.contains(&l.root)
+                    && !z.contains(&l.root)
+                    && !(zc && zif.contains(&l.root));
                 for &(i, _, _) in ds {
                     named[i] = true;
                     dirty[i] |= !clean;
@@ -1393,6 +1419,7 @@ impl Elaborated {
             model_vals,
             pkg_vals,
             region_vals,
+            two_vals,
             region_ranges,
             region_calls,
             sigs,

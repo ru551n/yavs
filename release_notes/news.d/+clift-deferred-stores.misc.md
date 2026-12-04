@@ -1,0 +1,1 @@
+Compiled processes keep more intermediate values in registers instead of writing them back at every signal read, slice, copy and temporary, which makes the hot code smaller and large designs a little faster.

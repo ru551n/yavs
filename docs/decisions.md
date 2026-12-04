@@ -18391,3 +18391,26 @@ Try-list item 3: the compiled activation (`rt::direct_entry`, inlined `Machine::
 - **What stays.** Values are unchanged by construction: a clean read maps nothing because there is nothing to map. Overlapping drivers, port edges, forces, `inout`, procedure-call drivers, metavalue starts and port defaults keep the map. Under `--cycle`, cycle mode keeps its own rules.
 - **Native statements.** A concurrent copy, gate, conditional or expression program in the two-state scope runs in the kernel again when every leaf it reads is clean (`Elaborated::two_ok`, kept by `lower_with`), its literals are `0` and `1`, and the code sets of its conditions treat `'L'`/`'H'` as `0`/`1` do: on 0/1 operands the nine-valued kernel operators give what the lowered two-state code gives. Anything else, and toggles, keep their lowered code.
 - **Tests.** `two_state.rs` `copies_of_clean_signals_run_in_the_kernel_and_others_map` (`tests/cycle/cleancopy.vhd`: copies, gates, conditionals and programs of clean and of other signals, a metavalue literal arm; a mutant that makes every statement native changes five counts), `perf.rs` `two_state_copy` (`copy_forwards` at least 6, 0 before); `two_state.rs` `signals_driven_in_parts_or_from_clean_constants_read_right` (`tests/cycle/cleanpart.vhd`; mutants that ignore the elaborated constant, treat unknown initializer parts as clean, skip a followed constant's initializer or allow overlapping drivers each change its counts), `perf.rs` `two_state_partrec` (`two_map_calls`, a new work counter of `yavs.two.map` calls).
+
+## Cranelift: deferred stores for signal reads, slices, copies and allocations (yavs-clift `lower.rs` `quiet`, `sig_read_inline`, 2026-12-04)
+
+Written by Claude (agent lukas-csize). In frame-mode code an instruction outside the quiet set stored its result in
+the register array at once and stored every deferred register before it, each store after a reload of the array's
+pointer from the stack. On a large CPU design such reloads and stores were about 12 percent of the bytes of the hot
+compiled code, and that code is about the size of the L2 cache, so cycles follow its size more than its instruction
+count (Cranelift without its optimiser: 18 percent more code, 7.6 percent more instructions, 14.6 percent more cycles).
+
+- **Change.** A `SigReadScalar` of any form the facts know (a constant reference too, not only a run-time element), a
+  `SigRead` whose length does not leave to the signal callback, `SlicePos`, `Alloc` and `LCopy` defer like `Pos` and
+  `Copy`: their fast paths call only memory helpers (`yavs_rt_codes`, `yavs_rt_planes`, `yavs_rt_lcopy`, the zeroing
+  helper) and they step only on their slow paths, whose blocks store the deferred registers first. A `SlicePos` of a
+  descriptor of the constant pool takes its dimension as constants (`const_dim`), as `Pos` does. Except the `Alloc` and
+  `LCopy` of an operand temporary of an in-place `ieee` native (`deferred`): the call's rare way steps them from the
+  frame after the call's own spill, so their operands are still stored at their pc (deferring them there gave a wrong
+  value in `composite/element_operands.vhd` under `--tier=clift`, caught by difftest before landing).
+- **Measured** (bench builds, solo runs alternated, 2026-12-04): against main, a CPU design 1.4 percent fewer
+  instructions and 2.3 percent fewer cycles (A/A 1.1 percent), L2 code misses 5 percent fewer, its hot compiled code 2
+  percent smaller; forced compiled 1.3 and 2.5 percent; a SoC design and a smaller CPU 0.4 percent fewer instructions
+  and 1.1 to 1.3 percent fewer cycles; the cycle mode with two-state 0.9 percent fewer instructions, cycles within the
+  A/A band. Total code size is level: the stores moved to the slow paths.
+- **Who decided.** Agent, under the orchestrator's go for the code-size lead (2026-12-04).

@@ -2513,7 +2513,8 @@ fn short_defs(f: &Func, l: &Live) -> Vec<bool> {
     for (_, bl) in f.blocks.iter() {
         let end = bl.end as usize;
         for (pc, i) in f.code.iter().enumerate().take(end).skip(bl.start as usize) {
-            if !quiet(i) {
+            // (A signal read defers only in its inline forms; `st` stores the others.)
+            if !quiet(i) && !matches!(i, Inst::SigReadScalar { .. }) {
                 continue;
             }
             let ds = defs(i);
@@ -2563,6 +2564,9 @@ fn quiet(i: &Inst) -> bool {
                 | Inst::BoundsLen { .. }
                 | Inst::BoundsPos { .. }
                 | Inst::BoundsSlice { .. }
+                | Inst::SlicePos { .. }
+                | Inst::Alloc { .. }
+                | Inst::LCopy { .. }
                 | Inst::SubtypeCheck { .. }
                 | Inst::SigVal { .. }
                 | Inst::MakeDope { .. }
@@ -3733,8 +3737,15 @@ fn gen_func(
                 .filter(|sv| sv.dst == sig && sv.len == 1 && sv.off <= i64::from(i32::MAX / 2)),
             _ => None,
         };
-        let run_read = match inst {
-            Inst::SigReadScalar { sig, .. } => g.sig_read_run(sig),
+        let inline_read = match inst {
+            Inst::SigReadScalar { sig, .. } => g.sig_read_inline(sig),
+            _ => false,
+        };
+        // A vector read calls only memory helpers, except a length that leaves to `signal`.
+        let vec_read = match inst {
+            Inst::SigRead { sig, .. } => g
+                .kint(Reg(sig.0 + 1))
+                .is_none_or(|l| (1..=i64::from(u32::MAX)).contains(&l)),
             _ => false,
         };
         // A `std_ulogic` table native steps only on its slow path, as a `Pos` does.
@@ -3743,9 +3754,12 @@ fn gen_func(
             Inst::CallNative { native, args, dst }
                 if matches!(native_kind(prog, f, native, args, dst), Some(NativeKind::Table(..)))
         );
+        // An operand temporary of an in-place native (`deferred`) is stepped from the frame on the
+        // call's rare way, after the call's spill: its operands are stored at its own pc.
         g.defer = g.nat.is_none()
             && g.live.is_some()
-            && (quiet(&inst) || fixed.is_some() || run_read || table)
+            && !deferred.contains(&pc)
+            && (quiet(&inst) || fixed.is_some() || inline_read || vec_read || table)
             && (g.batch.is_none() || batch_pure(prog, f, &inst));
         if g.nat.is_none() && !g.defer {
             // A branch only reads its condition: stored only if a block it leads to reads it too.
@@ -4525,9 +4539,14 @@ fn gen_func(
                 ..
             } => {
                 let (slow, join) = g.slow_path(pc, &inst);
-                let a = g.ld(dope);
-                let p = g.host(a, Some(dope), Op::C(0), Op::C(24), false, slow);
-                let (l, r, d) = g.dope_words(p);
+                // A descriptor of the constant pool: its range is known now, as for `Pos`.
+                let (l, r, d) = if let Some((l, r, d)) = g.const_dim(dope, 0) {
+                    (g.c64(l), g.c64(r), g.c64(d))
+                } else {
+                    let a = g.ld(dope);
+                    let p = g.host(a, Some(dope), Op::C(0), Op::C(24), false, slow);
+                    g.dope_words(p)
+                };
                 let (x, y, w) = (g.ld(left), g.ld(right), g.ld(dir));
                 let v = g.slice_in((l, r, d), (x, y, w), slow);
                 g.st(dst, v);
@@ -11181,12 +11200,11 @@ impl Gen<'_> {
         }
     }
 
-    /// `sig_read_known` will read reference `sig`, which is at a run-time element.
-    fn sig_read_run(&self, sig: Reg) -> bool {
-        self.sdyn.iter().any(|s| s.dst == sig)
-            && self
-                .sig_known(sig)
-                .is_some_and(|(_, f)| f.codes || f.planes || matches!(f.es, 1 | 4 | 8))
+    /// `sig_read_known` will read reference `sig`: a load with no test, no block and no call.
+    fn sig_read_inline(&self, sig: Reg) -> bool {
+        self.sig_known(sig).is_some_and(|(sv, f)| {
+            sv.off <= i64::from(i32::MAX / 2) && (f.codes || f.planes || matches!(f.es, 1 | 4 | 8))
+        })
     }
 
     /// The `TierSig` entry of the instance signal that reference registers `sig`, `sig + 1` name,
@@ -11325,7 +11343,7 @@ impl Gen<'_> {
         let Some((sv, f)) = self.sig_known(sig) else {
             return false;
         };
-        if sv.off > i64::from(i32::MAX / 2) || !(f.codes || f.planes || matches!(f.es, 1 | 4 | 8)) {
+        if !self.sig_read_inline(sig) {
             return false;
         }
         let ro = self.mf.with_readonly();

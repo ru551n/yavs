@@ -627,6 +627,9 @@ pub struct Elaborated {
     /// `--two-state` without those: the constants a process of its scope may drive a `'Z'` from
     /// (`Db::two_drivers`), by the process's scope.
     pub two_vals: std::collections::HashMap<(ScopeId, yavs_sem::DeclId), Val>,
+    /// `--two-state`, set by lowering: per leaf, whether it holds only `0` and `1`
+    /// (`Elaborated::two_clean`); empty without `--two-state`.
+    pub two_ok: Vec<bool>,
     /// With [`ElabConfig::keep_values`]: the globally static ranges, not locally static, of the
     /// types and subtypes of each instance's regions (a function of generics), evaluated apart
     /// from the model, as [`Elaborated::range`] gives them.

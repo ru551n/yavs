@@ -201,6 +201,14 @@ case!(
     &["--two-state"],
     [("two_map_calls", Max(0))]
 );
+// `--two-state`: concurrent copies of signals that hold only `0` and `1` run in the kernel, not
+// as lowered processes (0 forwards before).
+case!(
+    two_state_copy,
+    "ok=1006 chain=1006 pin=808 forced=1303",
+    &["--two-state"],
+    [("copy_forwards", Min(6))]
+);
 // `--two-state --init-x=1`: a record constant with metavalues read at every edge maps once per
 // run (a map per read cost Microwatt three quarters more instructions), the element of the table
 // read by a run-time index too, from a copy of the table made for that read (300 calls before).

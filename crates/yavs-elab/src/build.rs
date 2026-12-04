@@ -308,17 +308,24 @@ impl Elaborated {
             own.dedup();
             // A plain signal copy runs in the kernel when no one observes its activations
             // (statement counters, a debugger, foreign callbacks).
-            // `--two-state`: not in its scope, where the lowered code maps what it reads.
-            let native = cfg.edge_triggers && counters_off && !self.two_in(p.scope);
-            let copy = p.copy.as_ref().filter(|_| native).and_then(|src| {
-                (src.iter().zip(p.lsps.first()?))
-                    .map(|(&(sl, sr), &(k, dl, dr))| {
-                        let src = nets.kref(sl, sr);
-                        let d = ds[p.drivers.iter().position(|&x| x == k)?];
-                        Some((src, d, nets.kpart(dl, dr).1))
-                    })
-                    .collect::<Option<Vec<_>>>()
-            });
+            // `--two-state`: not in its scope, where the lowered code maps what it reads, unless
+            // a copy reads only leaves that hold `0` and `1` (`two_ok`).
+            let observed = !(cfg.edge_triggers && counters_off);
+            let native = !observed && !self.two_in(p.scope);
+            let clean = |src: &[(crate::LeafId, Range)]| {
+                (src.iter()).all(|(l, _)| self.two_ok.get(l.index()) == Some(&true))
+            };
+            let copy = (p.copy.as_ref())
+                .filter(|src| native || !observed && clean(src))
+                .and_then(|src| {
+                    (src.iter().zip(p.lsps.first()?))
+                        .map(|(&(sl, sr), &(k, dl, dr))| {
+                            let src = nets.kref(sl, sr);
+                            let d = ds[p.drivers.iter().position(|&x| x == k)?];
+                            Some((src, d, nets.kpart(dl, dr).1))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                });
             // So does a clock generator `x <= not x after T;`.
             let toggle = p.toggle.filter(|_| native).and_then(|t| {
                 let time = yavs_kernel::Time::from_vhdl(t.delay).ok()?;

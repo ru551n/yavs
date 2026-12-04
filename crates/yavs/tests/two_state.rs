@@ -515,6 +515,40 @@ fn signals_driven_in_parts_or_from_clean_constants_read_right() {
     }
 }
 
+/// A concurrent copy of a signal that holds only `0` and `1` (a register, another such copy)
+/// runs in the kernel; one of a port the testbench feeds (`'X'` and `'U'` elements) or of a forced
+/// signal keeps its lowered code and maps what it reads (hand-checked counts: an unmapped
+/// metavalue counts as neither 1 nor 0), with every start fill, on every tier and under `--cycle`.
+#[test]
+fn copies_of_clean_signals_run_in_the_kernel_and_others_map() {
+    let dir = tempdir("twostate-cleancopy");
+    analyze(&dir, "cleancopy.vhd");
+    for t in tiers() {
+        for scope in ["--two-state", "--two-state=cleancopy.dut"] {
+            for (fill, want) in [
+                (None, "ok=1006 chain=1006 pin=808 forced=1303"),
+                (Some("--init-x=1"), "ok=1006 chain=1006 pin=808 forced=1303"),
+                (Some("--init-unset=1"), "ok=610 chain=610 pin=808 forced=907"),
+            ] {
+                for cycle in [None, Some("--cycle")] {
+                    let mut args = vec!["run", "--work=work:lib", scope];
+                    args.extend(&t);
+                    args.extend(fill);
+                    args.extend(cycle);
+                    args.push("cleancopy");
+                    let o = yavs(&dir, &args);
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    assert!(
+                        o.status.success() && out.contains(want),
+                        "{args:?}: {out}{}",
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// #1203: the metavalues of a record constant's literal take their `--init-x` bits under
 /// `--two-state`, as a vector constant's do: read whole, by field, by element in a loop, by a
 /// scalar field, of a record and of an array of records, the same bits in both modes on every

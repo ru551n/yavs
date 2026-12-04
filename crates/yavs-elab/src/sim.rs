@@ -493,7 +493,8 @@ impl Elaborated {
             .start
             .take()
             .filter(|s| !opts.any_coverage() && s.pkgs == packages && !s.lowerer.externals_early());
-        let clean = self.two_clean(db, &opts, &archs);
+        let (clean, ok) = self.two_clean(db, &opts, &archs);
+        self.two_ok = ok;
         let key = self.lowering_key(db, &opts, &packages, &archs, &clean, session.as_ref());
         let (mut program, rest, start, learn, lib) =
             match key.as_ref().and_then(|k| k.get().map(|l| (k, l))) {
@@ -798,7 +799,7 @@ impl Elaborated {
         if captured {
             l.forget_free_objects();
         }
-        let clean = self.two_clean(db, &opts, archs);
+        let (clean, _) = self.two_clean(db, &opts, archs);
         let mut idx = Vec::new();
         // The functions lowered for each architecture: their `SigVal`s index its signals.
         let mut of_arch = Vec::new();
@@ -876,17 +877,20 @@ impl Elaborated {
         db: &Db,
         opts: &LowerOptions,
         archs: &[(UnitId, bool)],
-    ) -> HashMap<UnitId, std::collections::HashSet<yavs_sem::DeclId>> {
+    ) -> (
+        HashMap<UnitId, std::collections::HashSet<yavs_sem::DeclId>>,
+        Vec<bool>,
+    ) {
         use crate::hier::ObjKind;
         use yavs_kernel::{PortMode, Value};
         use yavs_logic::StdULogic;
         use yavs_sem::hir::{ObjRoot, StmtKind};
         let mut out = HashMap::new();
         if !opts.two_state || !opts.two_clean || !archs.iter().any(|a| a.1) {
-            return out;
+            return (out, Vec::new());
         }
         let Some(forced) = crate::collapse::forced(db, &self.sigs, &self.procs) else {
-            return out;
+            return (out, Vec::new());
         };
         let n = &self.nets;
         let clean_init = |v: &Value| match v {
@@ -1049,7 +1053,7 @@ impl Elaborated {
                     .insert(d);
             }
         }
-        out
+        (out, ok)
     }
 
     /// Where the result of [`Elaborated::lower_cold`] is kept (#479): the stage cache of the
@@ -1420,6 +1424,7 @@ impl Elaborated {
             pkg_vals,
             region_vals,
             two_vals,
+            two_ok,
             region_ranges,
             region_calls,
             sigs,

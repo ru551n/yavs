@@ -56,7 +56,8 @@ verification components (bus models and other processes that wait for a time) ke
     yavs run --two-state=tb --work=work:build/work tb           # the whole design, testbench included
 
 Without PATH one line on standard error names the design under test, and ``--cycle --cycle-report`` starts with the
-scopes. With ``--cycle`` the region is two-state when the cycle scope lies inside the two-state scope; a cycle scope
+scopes. The design under test found is kept in the work library with the compiled code (not with ``--no-cache``): a
+later run of the same design, generics and options reads it instead of looking again, and an analysed change looks again. With ``--cycle`` the region is two-state when the cycle scope lies inside the two-state scope; a cycle scope
 partly inside it is an error (E2123).
 
 * A value it reads from outside (a signal, a port, a generic, a constant of a package or an architecture, the result of

@@ -969,7 +969,7 @@ fn elaborate(
             // The design under test is found by cycle mode's checker (A64).
             detect: [&two_state, &cycle_scope]
                 .contains(&&Some(yavs_elab::ScopeReq::Auto))
-                .then(|| yavs_elab::DetectHook(std::sync::Arc::new(yavs_cycle::detect))),
+                .then(|| yavs_elab::DetectHook(std::sync::Arc::new(yavs_cycle::detect_cached))),
             two_state,
             cycle_scope,
             ..yavs_elab::ElabConfig::default()
@@ -1701,12 +1701,13 @@ fn prepare(
     // A debugger or VHPI plugin may force or deposit any port: those runs keep ports apart.
     let collapse = !a.debugged() && a.vhpi.is_empty();
     let compile_all = a.tier() == TierArg::Clift;
-    // Cycle mode's analysis is kept in the work library's cycle store, keyed by what it depends
-    // on: these options, besides the analysis, the generics it reads and the environment.
-    let values = a.cycle_on().then(|| {
+    let work = a.common.work.split_once(':').map_or("", |(_, d)| d);
+    let lib = (!a.common.no_cache && !work.is_empty()).then(|| std::path::Path::new(work));
+    // What the command line asked that cycle mode's analysis and the search for the design
+    // under test depend on. Not the library paths: a key names every file of the closure and
+    // its library.
+    let part = || {
         let c = &a.common;
-        let work = c.work.split_once(':').map_or("", |(_, d)| d);
-        // Not the library paths: the analysis key names every file of the closure and its library.
         let part = format!(
             "{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             c.top,
@@ -1727,17 +1728,29 @@ fn prepare(
             a.init_x.map(fill_kind),
         );
         // `--wave` exports what it records (A52), so its selection is part of the key.
-        let part = match &a.wave {
+        match &a.wave {
             Some(_) => format!(
                 "{part}|wave|{:?}|{:?}|{}",
                 a.wave_include, a.wave_exclude, a.wave_max_array
             ),
             None => part,
-        };
+        }
+    };
+    // The design under test (A64) is found by running cycle mode's checker on every process: a
+    // warm run reads it from the work library's store.
+    let auto = [a.two_scope(), a.cycle_scope()].contains(&Some(yavs_elab::ScopeReq::Auto));
+    yavs_cycle::detect_cache(
+        lib.filter(|_| auto),
+        part().into_bytes(),
+        a.common.generics.clone(),
+    );
+    // Cycle mode's analysis is kept in the work library's cycle store, keyed by what it depends
+    // on: these options, besides the analysis, the generics it reads and the environment.
+    let values = a.cycle_on().then(|| {
         yavs_cycle::analysis_cache(
-            (!c.no_cache && !work.is_empty()).then(|| std::path::Path::new(work)),
-            part.into_bytes(),
-            c.generics.clone(),
+            lib,
+            part().into_bytes(),
+            a.common.generics.clone(),
             a.cycle_strict.is_none() && a.cycle_report.is_none(),
         )
     });
@@ -1754,6 +1767,10 @@ fn prepare(
         color,
         encoding,
     )?;
+    // Plain `--two-state`: nothing reads the outside calls counted for the search's cache now.
+    if !a.cycle_on() {
+        yavs_interp::watch_outside(false);
+    }
     if a.common.print_hierarchy {
         print_hierarchy(&db, &e);
     }

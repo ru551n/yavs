@@ -524,3 +524,97 @@ fn the_cycle_report_needs_a_cycle_option() {
         "{err}"
     );
 }
+
+/// The design under test found is kept in the work library's cycle store: a warm run reads it,
+/// and a process that changes kind after the design is analysed again makes the next run look
+/// for it again (here instance `b` turns into a testbench model and leaves the scope).
+#[test]
+fn the_design_under_test_found_is_kept_until_the_design_changes() {
+    let dir = tempdir("scope-dutcache");
+    let src = |b_waits: bool| {
+        let body = if b_waits {
+            "process begin q <= d; wait for 3 ns; end process;"
+        } else {
+            "process (clk) begin if rising_edge(clk) then q <= d; end if; end process;"
+        };
+        format!(
+            "library ieee; use ieee.std_logic_1164.all;
+entity reg is port (clk, d : in std_logic; q : out std_logic); end;
+architecture a of reg is begin
+  process (clk) begin if rising_edge(clk) then q <= d; end if; end process;
+end;
+library ieee; use ieee.std_logic_1164.all;
+entity model is port (clk, d : in std_logic; q : out std_logic); end;
+architecture a of model is begin
+  {body}
+end;
+library ieee; use ieee.std_logic_1164.all;
+entity dc_tb is end;
+architecture t of dc_tb is
+  signal clk, d, qa, qb : std_logic := '0';
+begin
+  clk <= not clk after 5 ns when now < 100 ns;
+  process begin wait for 12 ns; d <= '1'; wait; end process;
+  a : entity work.reg port map (clk, d, qa);
+  b : entity work.model port map (clk, d, qb);
+end;
+"
+        )
+    };
+    let path = dir.join("dc.vhd");
+    let step = |b_waits: bool, flags: &[&str]| {
+        std::fs::write(&path, src(b_waits)).unwrap();
+        let o = yavs(
+            &dir,
+            &["analyze", "--std=2008", "--work=work:lib", "dc.vhd"],
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let mut args = vec![
+            "run",
+            "--std=2008",
+            "--work=work:lib",
+            "--two-state",
+            "--stop-time=200ns",
+        ];
+        args.extend(flags);
+        args.push("dc_tb");
+        let o = Command::new(env!("CARGO_BIN_EXE_yavs"))
+            .current_dir(&dir)
+            .env("YAVS_STD_CACHE", "off")
+            .env("YAVS_CYCLE_STATS", "1")
+            .args(["--color", "never"])
+            .args(&args)
+            .output()
+            .expect("run yavs");
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{err}");
+        err
+    };
+    let both = "design under test: dc_tb.a, dc_tb.b (";
+    let err = step(false, &[]);
+    assert!(
+        err.contains(both) && err.contains("design under test stored"),
+        "{err}"
+    );
+    let err = step(false, &[]);
+    assert!(
+        err.contains(both) && err.contains("design under test from the cache"),
+        "{err}"
+    );
+    // Another scope request is another key.
+    let err = step(false, &["--cycle"]);
+    assert!(err.contains("design under test stored"), "{err}");
+    // `b` waits for a time now: a testbench model, out of the scope.
+    let err = step(true, &[]);
+    assert!(
+        err.contains("design under test: dc_tb.a (") && err.contains("design under test stored"),
+        "{err}"
+    );
+    let err = step(true, &[]);
+    assert!(err.contains("design under test from the cache"), "{err}");
+    let err = step(true, &["--no-cache"]);
+    assert!(
+        err.contains("design under test: dc_tb.a (") && !err.contains("design under test from"),
+        "{err}"
+    );
+}

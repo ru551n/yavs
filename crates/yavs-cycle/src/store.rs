@@ -323,7 +323,7 @@ pub fn analysis_cache(
 /// the `Db`, the source files in order (spans name them by number), the command line, the
 /// environment variables of yavs, and the text files the elaboration read (`files`: name as
 /// given and bytes, with the working directory they are found from).
-fn base(db: &Db, s: &Setup, files: &[(Vec<u8>, Option<Vec<u8>>)]) -> Option<Vec<u8>> {
+fn base(db: &Db, part: &[u8], files: &[(Vec<u8>, Option<Vec<u8>>)]) -> Option<Vec<u8>> {
     let id = db
         .stages()?
         .identity(&db.stage_extent(), KIND, FORMAT.as_bytes())?;
@@ -336,7 +336,7 @@ fn base(db: &Db, s: &Setup, files: &[(Vec<u8>, Option<Vec<u8>>)]) -> Option<Vec<
     for i in 0..db.sources.len() {
         put(db.sources.get(yavs_diag::FileId(i as u32)).path.as_bytes());
     }
-    put(&s.part);
+    put(part);
     let mut env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
         .filter(|(k, _)| k.starts_with("YAVS_") && !ENV_SKIP.contains(&k.as_str()))
@@ -409,7 +409,7 @@ fn look(db: &Db, reads: &GenericReads) -> bool {
     if std::env::var_os("YAVS_CYCLE_SEEDS").is_some() {
         return false;
     }
-    let Some(mut b) = base(db, s, &files) else {
+    let Some(mut b) = base(db, &s.part, &files) else {
         return false;
     };
     // The scopes found or named (A64): what may join depends on them.
@@ -577,4 +577,97 @@ pub(crate) fn built() -> Result<(), Vec<Diagnostic>> {
         ));
     }
     Ok(())
+}
+
+/// The design under test found (A64), kept in the work library's store (not the cycle store,
+/// whose entry budget is the region's): [`detect_cached`].
+const DUT: &str = "dut1";
+
+/// Where [`detect_cached`] keeps what it finds: the store, the command line's part and the `-g`
+/// overrides (as [`analysis_cache`]).
+struct DutSetup {
+    store: Store,
+    part: Vec<u8>,
+    overrides: Vec<(String, String)>,
+    check: bool,
+}
+
+// ponytail: one design per process, as `SETUP`.
+static DUT_SETUP: Mutex<Option<DutSetup>> = Mutex::new(None);
+
+/// Keep the design under test found in the store of library directory `lib` (`None`: no
+/// cache), keyed as the analysis is but by every `-g` value (`part`: what the command line asked).
+pub fn detect_cache(lib: Option<&Path>, part: Vec<u8>, overrides: Vec<(String, String)>) {
+    let setup = lib.map(|l| DutSetup {
+        store: Store::of_library(l),
+        part,
+        overrides,
+        check: std::env::var_os("YAVS_CYCLE_CACHE_CHECK").is_some_and(|v| v == "1"),
+    });
+    // Elaboration that reads outside the sources before the search is not kept.
+    if setup.is_some() {
+        yavs_interp::watch_outside(true);
+    }
+    *DUT_SETUP.lock().unwrap_or_else(PoisonError::into_inner) = setup;
+}
+
+/// [`crate::detect`] through the cache of [`detect_cache`]: the search runs the checker on every
+/// process, a warm run reads its result instead.
+pub fn detect_cached(db: &Db, e: &Elaborated) -> yavs_elab::Detected {
+    let setup = DUT_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(s) = setup.as_ref() else {
+        return crate::dut::detect(db, e);
+    };
+    if yavs_interp::outside_calls() > yavs_interp::file_calls() {
+        return crate::dut::detect(db, e);
+    }
+    let Some(b) = base(db, &s.part, &yavs_interp::files_read()) else {
+        return crate::dut::detect(db, e);
+    };
+    let mut k = KeyBuilder::new(DUT);
+    k.part(&b)
+        .text(&e.hier.scopes.len().to_string())
+        .text(&e.procs.len().to_string());
+    // ponytail: every `-g` text, so test cases (a runner's generic per case) do not share it; the
+    // generics the walk read, as `look`, when that sharing matters.
+    for (n, v) in &s.overrides {
+        k.text(n).text(v);
+    }
+    let k = k.finish();
+    let (ns, np) = (e.hier.scopes.len(), e.procs.len());
+    let got = s
+        .store
+        .get(DUT, &k)
+        .and_then(|x| postcard::from_bytes::<(Vec<u32>, Vec<u32>)>(&x).ok())
+        .filter(|(r, o)| {
+            r.iter().all(|&x| (x as usize) < ns) && o.iter().all(|&x| (x as usize) < np)
+        })
+        .map(|(r, o)| yavs_elab::Detected {
+            roots: r.into_iter().map(yavs_elab::ScopeId).collect(),
+            outside: o.into_iter().map(|x| x as usize).collect(),
+        });
+    if let Some(d) = &got
+        && !s.check
+    {
+        stat(|| "design under test from the cache".into());
+        return d.clone();
+    }
+    let d = crate::dut::detect(db, e);
+    match got {
+        Some(c) if c != d => eprintln!(
+            "error: YAVS_CYCLE_CACHE_CHECK: the design under test in the cache differs from the one found now"
+        ),
+        Some(_) => stat(|| "design under test from the cache checked: the same".into()),
+        None => {
+            let v = (
+                d.roots.iter().map(|r| r.0).collect::<Vec<u32>>(),
+                d.outside.iter().map(|&x| x as u32).collect::<Vec<u32>>(),
+            );
+            if let Ok(bytes) = postcard::to_allocvec(&v) {
+                s.store.put(DUT, &k, &bytes);
+                stat(|| "design under test stored".into());
+            }
+        }
+    }
+    d
 }

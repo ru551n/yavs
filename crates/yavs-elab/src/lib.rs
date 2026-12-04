@@ -204,7 +204,7 @@ pub type DetectFn = dyn Fn(&Db, &Elaborated) -> Detected + Send + Sync;
 
 /// The design under test found: its roots, empty when the design has no RTL, and the processes
 /// in them that are not of it (the testbench's own, when the root is the top-level unit).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Detected {
     pub roots: Vec<ScopeId>,
     pub outside: Vec<usize>,

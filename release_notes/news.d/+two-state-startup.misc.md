@@ -1,0 +1,1 @@
+`--two-state` and `--cycle --two-state` start faster: the design under test found is kept in the work library and read by later runs instead of searched for again, and signals without an initial value take their two-state start value in one step.

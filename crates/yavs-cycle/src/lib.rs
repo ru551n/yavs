@@ -26,7 +26,7 @@ pub use codegen::{set_cache, set_threads};
 pub use dut::detect;
 use lower::{Kind, Op, Ref};
 pub use region::{set_no_asserts, set_two_state, set_wave};
-pub use store::analysis_cache;
+pub use store::{analysis_cache, detect_cache, detect_cached};
 
 /// Codes of cycle mode. Under `--cycle-strict` every reason a process below the top-level unit
 /// stays out is an error with its code; under `--cycle` the report gives the same codes.

@@ -908,6 +908,10 @@ impl Elab<'_> {
                     continue;
                 }
                 if let yavs_kernel::Value::Logic(lv) = &mut self.m.nets.leaves[first + k].init {
+                    if let Some(n) = fill_all_u(lv, StdULogic::Zero) {
+                        self.m.unset_elems += n as u64;
+                        continue;
+                    }
                     let n = (0..lv.len()).filter(|&i| lv.get(i) == StdULogic::U).count();
                     if n > 0 {
                         *lv = yavs_logic::LogicVec::from_fn(lv.len(), |i| match lv.get(i) {
@@ -5847,6 +5851,16 @@ impl Model {
             if !crate::eval::is_std_ulogic(db, *ty) {
                 continue;
             }
+            let one = match f {
+                yavs_logic::start::Fill::Zero => Some(StdULogic::Zero),
+                yavs_logic::start::Fill::One => Some(StdULogic::One),
+                yavs_logic::start::Fill::Random(_) => None,
+            };
+            if let Some(n) = one.and_then(|v| fill_all_u(lv, v)) {
+                self.unset_elems += n as u64;
+                changed.push(k);
+                continue;
+            }
             let salt = yavs_logic::start::salt(&[path.as_bytes(), &(k as u64).to_le_bytes()]);
             let n = (0..lv.len()).filter(|&i| lv.get(i) == StdULogic::U).count();
             if n > 0 {
@@ -7632,4 +7646,15 @@ fn clean01(c: &Val) -> bool {
         Val::Record(f) => f.iter().all(clean01),
         _ => true,
     }
+}
+
+/// A start value of all `'U'` (no initial value, the usual case) becomes all `v` in one fill: the
+/// count of elements filled, or `None` (nothing done) when it holds another value.
+fn fill_all_u(lv: &mut yavs_logic::LogicVec, v: yavs_logic::StdULogic) -> Option<usize> {
+    let n = lv.len();
+    if n == 0 || *lv != yavs_logic::LogicVec::new(n, yavs_logic::StdULogic::U) {
+        return None;
+    }
+    *lv = yavs_logic::LogicVec::new(n, v);
+    Some(n)
 }

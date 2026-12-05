@@ -205,6 +205,42 @@ impl Libs {
         name
     }
 
+    /// `libc`: pc0 to pc7 on top of `liba` (a second prefix level for the closures that use it).
+    fn libc(&self) {
+        for i in 0..8 {
+            let prev = if i == 0 {
+                "k9".to_string()
+            } else {
+                format!("c{}", i - 1)
+            };
+            let uses = if i == 0 {
+                "library liba; use liba.pa9.all;\n".to_string()
+            } else {
+                format!("use work.pc{}.all;\n", i - 1)
+            };
+            let f = self.write(
+                &format!("pc{i}.vhd"),
+                &format!(
+                    "{uses}package pc{i} is\n  constant c{i} : integer := {prev} + {i};\n  function g{i} (x : integer) return integer;\nend;\n\
+                     package body pc{i} is\n  function g{i} (x : integer) return integer is begin return 2 * x + c{i}; end;\nend;\n"
+                ),
+            );
+            self.analyze("libc", &["liba"], &f);
+        }
+    }
+
+    /// A testbench `tc<n>` that uses `libc`.
+    fn tbc(&self, n: u32) -> String {
+        let name = format!("tc{n}");
+        let text = format!(
+            "library liba, libc; use liba.pa4.all; use libc.pc7.all;\nentity {name} is end;\narchitecture a of {name} is\nbegin\n  process\n    variable v : integer := {n};\n  begin\n    \
+             report \"g=\" & integer'image(g7(v) + g7({n})) & \" ls=\" & integer'image(lsum(v + 40)) & \" f=\" & integer'image(f4(v));\n    wait;\n  end process;\nend;\n"
+        );
+        let f = self.write(&format!("{name}.vhd"), &text);
+        self.analyze("work", &["liba", "libc"], &f);
+        name
+    }
+
     fn run(&self, top: &str, more: &[&str]) -> Out {
         self.run_env(top, more, &[])
     }
@@ -217,6 +253,9 @@ impl Libs {
         ];
         if self.tmp.join("vals.vhd").exists() {
             a.push(format!("--map={}", self.spec("libb")));
+        }
+        if self.tmp.join("pc0.vhd").exists() {
+            a.push(format!("--map={}", self.spec("libc")));
         }
         a.extend(more.iter().map(|s| s.to_string()));
         a.push(top.to_string());
@@ -244,7 +283,8 @@ impl Libs {
 /// after initialisation (`libinit`) and the optimised copies of the library functions the runs
 /// called (`libopt`). Every run prints what a run without the cache prints, with an
 /// elaboration-time call of a package function (a session) and without, at one thread and four.
-/// Once the library is made every run of a closure reads them, and no run makes entries of its own.
+/// Once the library is made every run of a closure reads them, and a closure keeps only small
+/// entries of its own (optimised copies of its own functions).
 #[test]
 fn closures_share_the_lowered_library_and_its_state() {
     let l = Libs::new("share", false);
@@ -296,26 +336,40 @@ fn closures_share_the_lowered_library_and_its_state() {
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert_eq!(l.entries("libopt").len(), 1, "one entry names the lowering");
     assert_eq!(l.entries("libinit").len(), 1);
-    // The same closure again keeps reading the library's stages and makes no entry of its own
-    // (a closure's copy of the library is slower to read and fills the directory). The entries
-    // there are those of tops[0], which ran twice before the library was made.
+    // The same closure again keeps reading the library's stages and makes no big entry of its
+    // own (a closure's copy of the library costs a suite more to write than it saves). The big
+    // entries there are those of tops[0], which ran twice before the library was made.
     let own = || {
         std::fs::read_dir(l.tmp.join("work").join("yavs-cache"))
             .map(|d| {
                 d.flatten()
-                    .filter(|e| e.file_name().to_string_lossy().ends_with(".img"))
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| {
+                        n.ends_with(".img") && !n.starts_with("copt-") && !n.starts_with("sopt-")
+                    })
                     .count()
             })
             .unwrap_or(0)
     };
     let before = own();
-    for _ in 0..3 {
+    for round in 0..3 {
         let again = l.run(&tops[9], &[]);
         assert!(note(&again, "hit prefix lib "), "{again:?}");
-        assert!(!note(&again, "store "), "{again:?}");
+        assert!(
+            again
+                .stderr
+                .lines()
+                .filter(|l| l.starts_with("debug: cache: store "))
+                .all(|l| l.starts_with("debug: cache: store copt ")
+                    || l.starts_with("debug: cache: store sopt ")),
+            "{again:?}"
+        );
+        if round > 0 {
+            assert!(note(&again, "hit copt "), "{again:?}");
+        }
         assert_eq!(visible(&again), plain[9]);
     }
-    assert_eq!(own(), before, "no entries of the closure's own");
+    assert_eq!(own(), before, "no big entries of the closure's own");
 }
 
 /// The lowered library depends on the files of the prefix: editing a package of it makes a new
@@ -617,4 +671,109 @@ fn a_closure_on_the_library_links_what_its_last_run_compiled() {
         assert_eq!(l.run_env(t, &heat, &no_check).code, 0);
     }
     twice(&tops[4], Some(&a));
+}
+
+/// The keys of the closure's own optimised copies (`copt`) a run read or stored.
+fn copt_keys(o: &Out) -> Vec<String> {
+    o.stderr
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("debug: cache: hit copt ")
+                .or_else(|| l.strip_prefix("debug: cache: store copt "))
+        })
+        .map(|k| k.split(' ').next().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Runs of `t` until one reads the copies of the closure's own functions; every run prints what a
+/// run without the cache prints. Returns the entry's key.
+fn settled_copt(l: &Libs, t: &str) -> String {
+    let plain = visible(&l.run(t, &["--no-cache"]));
+    // The first run of a closure keeps nothing of its own, the second stores, the third reads.
+    for _ in 0..4 {
+        let r = l.run(t, &[]);
+        assert!(note(&r, "hit prefix lib "), "{t}: {r:?}");
+        assert_eq!(visible(&r), plain, "{t}");
+        if note(&r, "hit copt ") {
+            return copt_keys(&r)[0].clone();
+        }
+    }
+    panic!("{t}: never read its copies");
+}
+
+/// A closure on the lowered library keeps the optimised copies of its own functions, by the
+/// identity of its program: an edit of a package body of the library or of the testbench makes
+/// another program, whose runs never read the old copies.
+#[test]
+fn a_closure_on_the_library_keeps_copies_of_its_own_functions() {
+    let l = Libs::new("copt", false);
+    let tops: Vec<String> = (1..=5).map(|n| l.tb(n, n % 2 == 1)).collect();
+    for t in &tops[..SIGHTINGS as usize] {
+        assert_eq!(l.run(t, &[]).code, 0);
+    }
+    let t = &tops[4];
+    let a = settled_copt(&l, t);
+    // A package body of the library: a new prefix, made into a library by four closures.
+    let p = l.tmp.join("pa4.vhd");
+    let text = std::fs::read_to_string(&p).expect("read");
+    std::fs::write(&p, text.replace("a := a + 7;", "a := a + 8;")).expect("write");
+    l.analyze("liba", &[], &p);
+    let plain = visible(&l.run(t, &["--no-cache"]));
+    for t in &tops[..SIGHTINGS as usize] {
+        assert_eq!(l.run(t, &[]).code, 0);
+    }
+    let r = l.run(t, &[]);
+    assert!(!copt_keys(&r).contains(&a), "{r:?}");
+    assert_eq!(visible(&r), plain);
+    let b = settled_copt(&l, t);
+    assert_ne!(a, b);
+    // The testbench.
+    let f = l.tmp.join(format!("{t}.vhd"));
+    let text = std::fs::read_to_string(&f).expect("read");
+    std::fs::write(&f, text.replace("\"k=\"", "\"kk=\"")).expect("write");
+    l.analyze("work", &["liba"], &f);
+    let r = l.run(t, &[]);
+    assert!(!copt_keys(&r).iter().any(|k| *k == a || *k == b), "{r:?}");
+    let c = settled_copt(&l, t);
+    assert!(c != a && c != b);
+}
+
+/// The copies of a closure's own functions name the library its program starts with: when a
+/// longer prefix of the closure becomes a library, its functions get other ids, and the copies
+/// made on the shorter one are not read (the closure's files are the same).
+#[test]
+fn copies_of_own_functions_name_the_library_they_were_made_on() {
+    let l = Libs::new("coptlevel", false);
+    let tops: Vec<String> = (1..=SIGHTINGS).map(|n| l.tb(n, false)).collect();
+    for t in &tops {
+        assert_eq!(l.run(t, &[]).code, 0);
+    }
+    l.libc();
+    let x = l.tbc(1);
+    let short = settled_copt(&l, &x);
+    // Three more closures of the longer prefix make its library.
+    let plain = visible(&l.run(&x, &["--no-cache"]));
+    let more: Vec<String> = (2..=SIGHTINGS).map(|n| l.tbc(n)).collect();
+    for t in &more {
+        assert_eq!(
+            visible(&l.run(t, &[])),
+            visible(&l.run(t, &["--no-cache"])),
+            "{t}"
+        );
+    }
+    assert_eq!(l.entries("lib").len(), 1, "liba's");
+    let libc = std::fs::read_dir(l.tmp.join("libc").join("yavs-cache"))
+        .expect("dir")
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("lib-") && n.ends_with(".img")
+        })
+        .count();
+    assert_eq!(libc, 1, "the longer prefix's");
+    let r = l.run(&x, &[]);
+    assert!(!copt_keys(&r).contains(&short), "{r:?}");
+    assert_eq!(visible(&r), plain);
+    let long = settled_copt(&l, &x);
+    assert_ne!(short, long);
 }

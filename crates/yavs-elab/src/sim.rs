@@ -496,7 +496,7 @@ impl Elaborated {
         let (clean, ok) = self.two_clean(db, &opts, &archs);
         self.two_ok = ok;
         let key = self.lowering_key(db, &opts, &packages, &archs, &clean, session.as_ref());
-        let (mut program, rest, start, learn, lib) =
+        let (mut program, rest, start, learn, mut lib) =
             match key.as_ref().and_then(|k| k.get().map(|l| (k, l))) {
                 Some((k, lw)) => {
                     let Lowering {
@@ -558,6 +558,11 @@ impl Elaborated {
         };
         if let (Some(k), Some(id)) = (&key, &program.identity) {
             k.cache.note(&format!("program {id}"));
+        }
+        // A closure the library stages serve keeps the copies of its own functions by the
+        // program's identity, which names its lowering and the library's.
+        if let (Some(l), Some(id)) = (&mut lib, &program.identity) {
+            program.load_optimized(l.take_own(db, id));
         }
         // The predecoded code earlier runs of this program stored, named by its identity: also a
         // program built on a library prefix's lowering, which keeps no `ir` entry.
@@ -1180,6 +1185,8 @@ impl Elaborated {
         if let Some(lib) = &mut ir.lib {
             let made = ir.program.export_made(|f| lib.wants(f));
             lib.learn(made);
+            let own = ir.program.export_made(|f| lib.wants_own(f));
+            lib.learn_own(own);
         }
         let Some(l) = &mut ir.learn else { return };
         if ir.program.fresh_copies() > 0 {

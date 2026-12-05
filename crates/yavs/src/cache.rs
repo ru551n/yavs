@@ -92,6 +92,8 @@ struct Stages {
     extent: Vec<usize>,
     /// Whether the closure has entries of its own (made on its second run).
     closure: bool,
+    /// Whether it keeps the small ones (`libstage::SMALL_KINDS`): served by the library stages.
+    small: bool,
     /// Longest first.
     levels: Vec<Level>,
     opts: Options,
@@ -140,7 +142,8 @@ fn wait_for(wait: impl FnOnce(std::time::Duration) -> bool) -> Option<(bool, u12
 
 impl Stages {
     fn key(&self, extent: &[usize], kind: &str, part: &[u8]) -> Option<Key> {
-        self.closure.then(|| self.entry_key(extent, kind, part))
+        let small = self.small && yavs_elab::libstage::SMALL_KINDS.contains(&kind);
+        (self.closure || small).then(|| self.entry_key(extent, kind, part))
     }
 
     /// The key of a stage entry, whether the closure keeps entries yet or not.
@@ -247,6 +250,10 @@ impl StageCache for Stages {
         self.closure
     }
 
+    fn small(&self) -> bool {
+        self.closure || self.small
+    }
+
     fn analysed(&self) -> Vec<usize> {
         self.extent.clone()
     }
@@ -324,10 +331,26 @@ impl StageCache for Stages {
 /// in the caches of the closure's library prefixes.
 #[allow(clippy::too_many_arguments)]
 fn with_stages(
+    db: Db,
+    store: Store,
+    k: &Key,
+    closure: bool,
+    levels: Vec<Level>,
+    opts: &Options,
+    verified: &Arc<std::collections::HashSet<String>>,
+    turn: Turn,
+) -> Db {
+    with_stages_small(db, store, k, closure, false, levels, opts, verified, turn)
+}
+
+/// [`with_stages`] for a closure that keeps only the small entries of its own (`small`).
+#[allow(clippy::too_many_arguments)]
+fn with_stages_small(
     mut db: Db,
     store: Store,
     k: &Key,
     closure: bool,
+    small: bool,
     levels: Vec<Level>,
     opts: &Options,
     verified: &Arc<std::collections::HashSet<String>>,
@@ -339,6 +362,7 @@ fn with_stages(
         base: k.hex(),
         extent,
         closure,
+        small,
         levels,
         opts: opts.clone(),
         verified: verified.clone(),
@@ -713,15 +737,28 @@ pub fn analyze_closure(
     if !ahead {
         levels.clear();
     }
-    // A closure under a library whose lowered form is made has no entries of its own, whatever
-    // its run count: the prefix image, the library stages and the analysis of its own files give
-    // what a run needs, and a copy of the library per closure (5 MB of analysis, the same again
-    // lowered) is slower to read than the shared ones, is written by every closure of a suite
-    // that runs twice, and fills the library directory.
+    // A closure under a library whose lowered form is made reads the library stages at every
+    // run and keeps only small entries of its own (optimised copies of its own functions), from
+    // its second run on: a copy of the library per closure (analysis, program, package state,
+    // about 9 MB) costs a suite more to write than it saves.
     if library_made(&levels) {
         debug(format!("{} uses the library stages", k.hex()));
+        let again = store.noted(KIND, &k);
+        if !again {
+            store.note(KIND, &k);
+        }
         return (
-            with_stages(db, store, &k, false, levels, &opts, &verified, Turn::Done),
+            with_stages_small(
+                db,
+                store,
+                &k,
+                false,
+                again,
+                levels,
+                &opts,
+                &verified,
+                Turn::Done,
+            ),
             r,
         );
     }

@@ -4347,6 +4347,18 @@ allocator would keep resident through the rest of the run (peak 224 MB of a cold
   each; sharing between prefixes would need a program delta); a design that instantiates a generic during
   elaboration (the `Db` grows) lowers as before; a library with a subprogram that cannot be lowered ahead of the design
   keeps it for the closure (it is skipped, not the library).
+- **Small entries of the closure's own** (2026-12-05, supersedes "gets no entries of its own" above). A closure the
+  library stages serve keeps, from its second run on, the optimised copies of its own functions (kind `copt`, those
+  with ids after the library's, by `Program::identity`, which names the closure's lowering and the library lowering
+  it goes on from) and of its elaboration session (`sopt`, whose step digests now name the library lowering too):
+  `StageCache::small`, separate from `closure`, which still means a full image of its own. Without them every run of
+  such a closure optimised its processes and the functions it calls again (300 functions per run of a testbench
+  with many configurations of the first library's suite). Its own analysis, program and package state stay out: they
+  repeat the library (about 9 MB per closure), and on the second library's regression, where every test is its own
+  closure, the run that writes them cost more than all later runs saved. Predecoded code (`pdec`) stays out too: it
+  repeats the library's functions in every closure (0.5 MB each) for 2 percent. The reason for the rule above, the 96
+  entries per directory, is gone since "Size of the compilation cache" (#1027). Ceiling: a closure with a big
+  elaboration session still initialises its packages and replays its units in every run.
 
 ## Kernel round 5: the cost of a wake-up, second pass (yavs-kernel, yavs-interp, #440, 2026-10-20)
 

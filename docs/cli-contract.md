@@ -224,7 +224,9 @@ identical to a run without it, at any `--threads`.
   continues from a prefix entry (`pre-<key>.img`) kept in the cache of the library of the prefix's last
   file (made by the second different closure that starts with the prefix, the first only leaves a note);
   the output is the same as from source. A closure under a prefix whose library is lowered and kept
-  (kinds `lib`, `libopt`, `libinit` beside the prefix entry) makes no entries of its own at any run.
+  (kinds `lib`, `libopt`, `libinit` beside the prefix entry) makes no analysis image, program or package state of its
+  own; from its second run it keeps the optimised copies of its own functions and of its elaboration-time calls
+  (`copt`, `sopt`, a few hundred kilobytes) in the work library's cache.
 - The elaboration-time calls of a closure whose session can be replayed (kinds `sreq`, `send`) are stored by the
   first run after the optimised copies of those calls (`sopt`) are stored, usually the third, and taken from the
   fourth on: the third run of such a testbench is dearer, the steady state starts one run later. Output is the same.

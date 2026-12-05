@@ -139,6 +139,12 @@ pub trait StageCache: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Whether the closure keeps small entries of its own (optimised copies): one with entries
+    /// of its own does, and so does one served by a library prefix from its second run on.
+    fn small(&self) -> bool {
+        self.closure()
+    }
+
     /// The [`Db::extent`] the analysis ended with: the library prefix entries are valid for a
     /// `Db` that has not grown since.
     fn analysed(&self) -> Vec<usize> {

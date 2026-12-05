@@ -761,7 +761,7 @@ struct CopiesEntry {
 }
 
 /// The stage entry kind of [`Copies`].
-const COPIES: &str = "sopt";
+pub(crate) const COPIES: &str = "sopt";
 
 /// `YAVS_SOPT_CHECK` (not empty and not `0`): the stored copies of [`Copies`] are not used; the
 /// run optimises as without them, and a copy it makes that differs from the stored one is an
@@ -779,7 +779,7 @@ impl Copies {
         self.entry
             .get_or_insert_with(|| {
                 // A closure's first run keeps nothing of its own.
-                let cache = db.stages().filter(|c| c.closure())?.clone();
+                let cache = db.stages().filter(|c| c.small())?.clone();
                 let extent = db.stage_extent();
                 let steps: Vec<(u64, Vec<yavs_ir::OptCopy>)> = cache
                     .get(&extent, COPIES, &[])
@@ -845,10 +845,12 @@ impl Copies {
             return false;
         };
         let mut fresh = false;
+        let lib = live.lib.as_ref().map_or(0, |u| u.funcs);
         live.rt.prog.export_made(|f| {
             let i = live.steps.partition_point(|&(_, lo, _)| lo <= f.0);
             if let Some(&(d, _, hi)) = i.checked_sub(1).and_then(|i| live.steps.get(i))
                 && f.0 < hi
+                && f.0 as usize >= lib
                 && !e
                     .steps
                     .get(&d)
@@ -888,8 +890,11 @@ impl Copies {
             }
         }
         let mut new = std::collections::HashSet::new();
+        // The library's own functions are kept with the library (`libopt`).
+        let lib = live.lib.as_ref().map_or(0, |u| u.funcs);
         live.rt.prog.export_made(|f| {
             if let Some(d) = at(f.0)
+                && f.0 as usize >= lib
                 && !had(d, f.0)
             {
                 new.insert(f.0);
@@ -1736,10 +1741,14 @@ impl Session {
         }
         let lw = l.snapshot_take().map_err(lower)?;
         let prog = Arc::new(lw.program);
+        // The library's functions run with the copies earlier runs of the prefix made.
+        if let Some(u) = &lib {
+            prog.load_optimized(u.optimized());
+        }
         // Optimised copies are kept for programs of functions only: a thunk reads the objects of
         // the region it was lowered for.
         let mut steps = Vec::new();
-        if lib.is_none() && self.inits.is_empty() && self.exprs.is_empty() {
+        if self.inits.is_empty() && self.exprs.is_empty() {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
             let ids = |v: &mut dyn Iterator<Item = usize>| v.collect::<Vec<_>>();
@@ -1750,6 +1759,8 @@ impl Session {
                     .iter()
                     .map(|&(d, c)| 2 * yavs_sem::Id::index(d) + usize::from(c))),
                 db.extent(),
+                // A program on a library prefix: its lowering, ids and all.
+                lib.as_ref().and_then(|u| u.identity()),
             )
                 .hash(&mut h);
             let (d, n) = self.copies.step(db, &mut steps, h.finish(), 0, &prog);

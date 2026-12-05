@@ -24,6 +24,16 @@ use yavs_sem::{Db, StageCache, UnitId};
 pub const LIB: &str = "lib";
 const OPT: &str = "libopt";
 pub(crate) const INIT: &str = "libinit";
+/// The optimised copies of a closure's own functions (those after the library's), in the
+/// closure's entries, by the identity of the program (`Program::identity`, which names the
+/// closure's lowering and the library's).
+pub(crate) const OWN: &str = "copt";
+
+/// The kinds of the closure's own entries a closure served by a library prefix keeps
+/// (`StageCache::small`): the optimised copies of its own functions and of its elaboration
+/// session's (`sopt`), about 0.2 MB, not a copy of the library. Predecoded code (`pdec`, twice
+/// that) is left out: it repeats the library's functions in every closure.
+pub const SMALL_KINDS: &[&str] = &[OWN, crate::pkgcall::COPIES];
 
 /// How many different closures must have asked for a prefix's library before it is made: making
 /// it costs about a third of a second (two lowerings and the image) and 10 MB of disk, and a first
@@ -75,6 +85,10 @@ pub(crate) struct LibUse {
     copies: Vec<OptCopy>,
     /// Their functions: only others are written back.
     stored: HashSet<u32>,
+    /// Where the closure's own copies are kept ([`OWN`]: extent and program identity), once
+    /// [`LibUse::take_own`] asked, and the functions the entry held.
+    own: Option<(Vec<usize>, Vec<u8>)>,
+    own_stored: HashSet<u32>,
 }
 
 /// Whether the analysis of `db` has the library prefix of `units` units unchanged: no package
@@ -190,6 +204,8 @@ pub(crate) fn lowerer<'a>(
                 shared: h.shared,
                 copies,
                 stored,
+                own: None,
+                own_stored: HashSet::new(),
             },
         )));
     }
@@ -313,6 +329,12 @@ impl LibUse {
         std::mem::take(&mut self.copies)
     }
 
+    /// [`LibUse::take_optimized`] without taking them: for the elaboration session's program,
+    /// which the simulation's then replaces.
+    pub(crate) fn optimized(&self) -> Vec<OptCopy> {
+        self.copies.clone()
+    }
+
     fn entry(&self) -> Vec<OptCopy> {
         read_copies(self.cache.prefix_get(self.level, OPT, &self.part))
     }
@@ -342,6 +364,49 @@ impl LibUse {
         all.sort_by_key(|c| c.func.0);
         if let Ok(bytes) = postcard::to_stdvec(&all) {
             self.cache.prefix_put(self.level, OPT, &self.part, &bytes);
+        }
+    }
+
+    /// The optimised copies earlier runs of program `identity` made of the closure's own
+    /// functions; nothing when the closure keeps no small entries.
+    pub(crate) fn take_own(&mut self, db: &Db, identity: &str) -> Vec<OptCopy> {
+        if !self.cache.small() {
+            return Vec::new();
+        }
+        let key = (db.stage_extent(), identity.as_bytes().to_vec());
+        let copies = read_copies(self.cache.get(&key.0, OWN, &key.1));
+        self.own_stored = copies.iter().map(|c| c.func.0).collect();
+        self.own = Some(key);
+        copies
+    }
+
+    /// Whether the closure's entry lacks the optimised copy of `f`, a function of its own.
+    pub(crate) fn wants_own(&self, f: yavs_ir::FuncId) -> bool {
+        self.own.is_some() && (f.0 as usize) >= self.funcs && !self.own_stored.contains(&f.0)
+    }
+
+    /// Store the copies of the closure's own functions this run made (`wants_own`) with those
+    /// the entry holds.
+    pub(crate) fn learn_own(&mut self, new: Vec<OptCopy>) {
+        let Some((extent, id)) = &self.own else {
+            return;
+        };
+        if new.is_empty() {
+            return;
+        }
+        let mut all = read_copies(self.cache.get(extent, OWN, id));
+        let have: HashSet<u32> = all.iter().map(|c| c.func.0).collect();
+        for c in new {
+            if have.contains(&c.func.0) {
+                continue;
+            }
+            self.own_stored.insert(c.func.0);
+            all.push(c);
+        }
+        self.own_stored.extend(have);
+        all.sort_by_key(|c| c.func.0);
+        if let Ok(bytes) = postcard::to_stdvec(&all) {
+            self.cache.put(extent, OWN, id, &bytes);
         }
     }
 

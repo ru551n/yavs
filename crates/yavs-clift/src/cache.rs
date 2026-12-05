@@ -163,14 +163,14 @@ impl Kv {
         b.text(&yavs_ir::opt::fingerprint()).part(k);
         b.finish()
     }
+}
 
-    /// Whether the store has the compiled code of `func`.
-    pub(crate) fn has(&self, isa: &dyn TargetIsa, func: &Function) -> bool {
-        let k = Self::key(&clif_key(isa, func));
-        stores()
-            .iter()
-            .any(|s| s.payload_len(KIND, &k).is_some_and(|n| n > 0))
-    }
+/// Whether a store of [`stores`] has the compiled code under Cranelift's key `clif`.
+pub(crate) fn has_code(clif: &[u8; 32]) -> bool {
+    let k = Kv::key(clif);
+    stores()
+        .iter()
+        .any(|s| s.payload_len(KIND, &k).is_some_and(|n| n > 0))
 }
 
 /// Cranelift's key of `func` for this target, as bytes.
@@ -413,8 +413,16 @@ pub(crate) fn pre_get(k: &Key) -> Option<Pre> {
     postcard::from_bytes(e.as_ref()).ok()
 }
 
+static LOWERED: AtomicUsize = AtomicUsize::new(0);
+
+/// Bodies lowered so far in this process (frame-mode code, variants, bodies for the inliner).
+pub fn lowered() -> usize {
+    LOWERED.load(Ordering::Relaxed)
+}
+
 /// A body of `f<id>` or `n<id>` is being made.
 pub(crate) fn note_lowered(id: u32, native: bool) {
+    LOWERED.fetch_add(1, Ordering::Relaxed);
     debug("lowered", || format!("{id} native={native}"));
 }
 

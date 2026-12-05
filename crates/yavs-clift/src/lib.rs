@@ -24,7 +24,8 @@ mod lower;
 pub use blockcov::{BodyCov, snapshot as blockcov_snapshot, write as blockcov_write};
 #[cfg(feature = "clift")]
 pub use cache::{
-    cache_stats, flush_lists, key_reused, pre_unstored, set_cache, set_shared, sub_copy_stats,
+    cache_stats, flush_lists, key_reused, lowered, pre_unstored, set_cache, set_shared,
+    sub_copy_stats,
 };
 
 #[cfg(feature = "clift")]

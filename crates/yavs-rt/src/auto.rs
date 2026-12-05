@@ -34,7 +34,7 @@ use yavs_interp::{CountStat, Runtime, Tier, TierHost};
 use yavs_ir::{FuncId, FuncKind};
 
 use crate::generator::{Generator, StartError};
-use crate::native::{Part, native_set, too_big};
+use crate::native::{NativeMemo, Part, native_set, too_big};
 use crate::profile::{self, Profile, Snapshot};
 use crate::rt::{RunFn, back_edges, call, enter, loops};
 
@@ -81,16 +81,26 @@ impl Heat {
 /// what interpreting its body costs: the small helpers a testbench calls millions of times ran
 /// slower compiled, #432), except a function the interpreter calls on a native frame once
 /// compiled (`called_natively`): that call costs less than its own.
-fn too_short(prog: &yavs_ir::Program, f: &yavs_ir::Func, id: FuncId) -> Option<String> {
-    crate::rt::too_short(prog, f).filter(|_| !called_natively(prog, f, id))
+fn too_short(
+    prog: &yavs_ir::Program,
+    f: &yavs_ir::Func,
+    id: FuncId,
+    nm: &NativeMemo,
+) -> Option<String> {
+    crate::rt::too_short(prog, f).filter(|_| !called_natively(prog, f, id, nm))
 }
 
 /// Whether the interpreter calls `f` (`id`) on a native frame once compiled (`Tier::call`): it
 /// runs on native frames and has no static link.
-fn called_natively(prog: &yavs_ir::Program, f: &yavs_ir::Func, id: FuncId) -> bool {
+fn called_natively(
+    prog: &yavs_ir::Program,
+    f: &yavs_ir::Func,
+    id: FuncId,
+    nm: &NativeMemo,
+) -> bool {
     f.parent.is_none()
         && matches!(f.kind, FuncKind::Function | FuncKind::Procedure)
-        && native_set(prog, [id]).contains(&id)
+        && nm.is(prog, id)
 }
 
 /// Why `f` stays interpreted although hot: every loop of it only reads one array position per
@@ -142,7 +152,7 @@ fn loop_share(prog: &yavs_ir::Program, f: &yavs_ir::Func) -> usize {
 /// about 1.3 times faster compiled (the interpreter spends its time dispatching them), so it
 /// is worth compiling earlier than testbench code, whose time goes to what the interpreter's
 /// own functions do (#432).
-pub(crate) fn compute(prog: &yavs_ir::Program, f: &yavs_ir::Func) -> bool {
+pub(crate) fn compute(prog: &yavs_ir::Program, f: &yavs_ir::Func, nm: &NativeMemo) -> bool {
     let mut inside = vec![false; f.code.len()];
     if loops(prog, f) {
         for r in back_edges(prog, f) {
@@ -152,7 +162,7 @@ pub(crate) fn compute(prog: &yavs_ir::Program, f: &yavs_ir::Func) -> bool {
         return false;
     }
     let total = inside.iter().filter(|&&b| b).count();
-    let nc = calls_native(prog, f);
+    let nc = nm.calls(prog, f);
     let stepped = (0..f.code.len())
         .filter(|&pc| inside[pc] && crate::native::leaves(prog, f, pc, &nc))
         .count();
@@ -172,48 +182,66 @@ fn must_calls(prog: &yavs_ir::Program, f: &yavs_ir::Func) -> Vec<FuncId> {
         Inst::Call { func, .. } | Inst::CallProt { func, .. } => Some(*func),
         _ => None,
     };
-    // Whether an exit is reached from the entry without a call of `skip`.
-    let escapes = |skip: Option<FuncId>| -> bool {
-        let mut seen = vec![false; n];
-        let mut work = vec![0usize];
-        while let Some(pc) = work.pop() {
-            if pc >= n
-                || skip.is_some() && callee(pc) == skip
-                || std::mem::replace(&mut seen[pc], true)
-            {
-                continue;
-            }
-            if exit(pc) {
-                return true;
-            }
-            if let Some(s) = crate::regs::succs(prog, f, pc, &f.code[pc]) {
-                work.extend(s.into_iter().map(|t| t as usize));
-            }
+    // Forward must-analysis: the callees called on every path from the entry to each
+    // instruction, as bits of the distinct callees (one pass, not one search per callee).
+    let mut ids: Vec<FuncId> = Vec::new();
+    for c in (0..n).filter_map(callee) {
+        if !ids.contains(&c) {
+            ids.push(c);
         }
-        false
-    };
-    let mut out = Vec::new();
-    // ponytail: one search per distinct callee; a function over `HOT_ROOT_MAX` instructions
-    // brings none along, a dominator tree if one needs it.
-    if n > 0 && n <= HOT_ROOT_MAX && escapes(None) {
-        for c in (0..n).filter_map(callee) {
-            if !out.contains(&c) && !escapes(Some(c)) {
-                out.push(c);
+    }
+    if n == 0 || n > HOT_ROOT_MAX || ids.is_empty() {
+        return Vec::new();
+    }
+    let words = ids.len().div_ceil(64);
+    let bit = |pc: usize| callee(pc).and_then(|c| ids.iter().position(|&d| d == c));
+    let mut at: Vec<Option<Vec<u64>>> = vec![None; n];
+    at[0] = Some(vec![0; words]);
+    let mut work = vec![0usize];
+    let mut exits: Option<Vec<u64>> = None;
+    while let Some(pc) = work.pop() {
+        let mut set = at[pc].clone().expect("reached");
+        if exit(pc) {
+            let e = exits.get_or_insert_with(|| set.clone());
+            e.iter_mut().zip(&set).for_each(|(a, b)| *a &= b);
+            continue;
+        }
+        if let Some(b) = bit(pc) {
+            set[b / 64] |= 1 << (b % 64);
+        }
+        for t in crate::regs::succs(prog, f, pc, &f.code[pc])
+            .into_iter()
+            .flatten()
+        {
+            let t = t as usize;
+            let Some(slot) = at.get_mut(t) else { continue };
+            let changed = match slot {
+                None => {
+                    *slot = Some(set.clone());
+                    true
+                }
+                Some(old) => {
+                    let mut c = false;
+                    for (a, b) in old.iter_mut().zip(&set) {
+                        c |= *a & !b != 0;
+                        *a &= b;
+                    }
+                    c
+                }
+            };
+            if changed {
+                work.push(t);
             }
         }
     }
-    out
-}
-
-/// The functions `f` calls that run on native frames once compiled (a call of one is direct).
-fn calls_native(prog: &yavs_ir::Program, f: &yavs_ir::Func) -> std::collections::HashSet<FuncId> {
-    native_set(
-        prog,
-        f.code.iter().filter_map(|i| match i {
-            yavs_ir::Inst::Call { func, .. } | yavs_ir::Inst::CallProt { func, .. } => Some(*func),
-            _ => None,
-        }),
-    )
+    // (No exit reached: none.)
+    let Some(e) = exits else {
+        return Vec::new();
+    };
+    (0..ids.len())
+        .filter(|&b| e[b / 64] >> (b % 64) & 1 == 1)
+        .map(|b| ids[b])
+        .collect()
 }
 
 /// The instructions an activation of process `f` runs once it has suspended (those reached from
@@ -221,15 +249,20 @@ fn calls_native(prog: &yavs_ir::Program, f: &yavs_ir::Func) -> std::collections:
 /// compiled code for a callback into the interpreter's functions: every instruction it does not
 /// run inline (`is_inline`: steps, natives, signal operations), and each `Stmt` where
 /// temporaries are recorded as roots (it is stepped then).
-fn callbacks(prog: &yavs_ir::Program, f: &yavs_ir::Func, same: bool) -> (usize, usize) {
-    let (out, total) = leaving(prog, f, same);
+fn callbacks(
+    prog: &yavs_ir::Program,
+    f: &yavs_ir::Func,
+    same: bool,
+    nm: &NativeMemo,
+) -> (usize, usize) {
+    let (out, total) = leaving(prog, f, same, nm);
     (out.len(), total)
 }
 
 /// The kinds of the instructions `callbacks` counts as leaving, most frequent first (trace only).
-fn leave_kinds(prog: &yavs_ir::Program, f: &yavs_ir::Func, same: bool) -> String {
+fn leave_kinds(prog: &yavs_ir::Program, f: &yavs_ir::Func, same: bool, nm: &NativeMemo) -> String {
     let mut m = std::collections::BTreeMap::<String, usize>::new();
-    for pc in leaving(prog, f, same).0 {
+    for pc in leaving(prog, f, same, nm).0 {
         let d = format!("{:?}", f.code[pc]);
         *m.entry(d.split([' ', '{', '(']).next().unwrap_or("").to_string())
             .or_default() += 1;
@@ -244,7 +277,12 @@ fn leave_kinds(prog: &yavs_ir::Program, f: &yavs_ir::Func, same: bool) -> String
 
 /// The pcs `callbacks` counts as leaving, and the instructions an activation runs. With `same`
 /// a wait compiled code skips (`yavs_rt_wait_same`) counts once, not once per `WaitOn`.
-fn leaving(prog: &yavs_ir::Program, f: &yavs_ir::Func, same: bool) -> (Vec<usize>, usize) {
+fn leaving(
+    prog: &yavs_ir::Program,
+    f: &yavs_ir::Func,
+    same: bool,
+    nm: &NativeMemo,
+) -> (Vec<usize>, usize) {
     use yavs_ir::Inst;
     let n = f.code.len();
     let mut seen = vec![false; n];
@@ -265,7 +303,7 @@ fn leaving(prog: &yavs_ir::Program, f: &yavs_ir::Func, same: bool) -> (Vec<usize
         }
     }
     let roots = (0..n).any(|pc| seen[pc] && matches!(f.code[pc], Inst::TempRoot { .. }));
-    let nc = calls_native(prog, f);
+    let nc = nm.calls(prog, f);
     let skipped: Vec<(usize, usize)> = if same {
         yavs_interp::static_wait(prog, f, 1)
     } else {
@@ -303,9 +341,10 @@ fn too_many_callbacks(
     f: &yavs_ir::Func,
     id: FuncId,
     same: bool,
+    nm: &NativeMemo,
 ) -> Option<String> {
     if f.kind == FuncKind::Process {
-        let (out, total) = callbacks(prog, f, same);
+        let (out, total) = callbacks(prog, f, same, nm);
         return (out * CALLBACKS > total).then(|| {
             format!(
                 "{out} of the {total} IR instructions an activation runs leave the compiled \
@@ -315,10 +354,10 @@ fn too_many_callbacks(
     }
     // A function on frame-mode code: the same rule over its instructions (a call of a function
     // that runs on native frames is a direct call).
-    if called_natively(prog, f, id) {
+    if called_natively(prog, f, id, nm) {
         return None;
     }
-    let nc = calls_native(prog, f);
+    let nc = nm.calls(prog, f);
     let out = (0..f.code.len())
         .filter(|&pc| crate::native::leaves(prog, f, pc, &nc))
         .count();
@@ -1536,6 +1575,8 @@ struct Worker {
     in_cache_frame: Vec<std::cell::OnceCell<bool>>,
     /// `native_set` of each function alone, once asked (`nset`).
     nsets: Vec<std::cell::OnceCell<std::collections::HashSet<FuncId>>>,
+    /// Whether each function is in its own `native_set`, once asked.
+    nmemo: NativeMemo,
     /// The sampled time `pick` waits for: the cheapest candidate it last refused fits the budget
     /// from then on.
     pick_at: u64,
@@ -1881,6 +1922,7 @@ impl Worker {
             in_cache: vec![Default::default(); nfuncs],
             in_cache_frame: vec![Default::default(); nfuncs],
             nsets: vec![Default::default(); nfuncs],
+            nmemo: NativeMemo::default(),
             pick_at: 0,
             note,
             leaf: Default::default(),
@@ -1965,15 +2007,12 @@ impl Worker {
             self.seen = seen;
             self.leaf.clear();
         }
-        let (prog, time, table) = (&self.prog, &self.time, &self.table);
+        let (prog, time, table, nm) = (&self.prog, &self.time, &self.table, &self.nmemo);
         let to = *self.leaf.entry(id).or_insert_with(|| {
             let f = prog.func(id)?;
             // The interpreter calls any other function on a native frame (`Tier::call`), so
             // compiling it alone gains; a nested one is entered with its frame-mode code.
-            if f.parent.is_none()
-                || too_short(prog, f, id).is_none()
-                || !crate::native::native_set(prog, [id]).contains(&id)
-            {
+            if f.parent.is_none() || too_short(prog, f, id, nm).is_none() || !nm.is(prog, id) {
                 return None;
             }
             (0..time.len())
@@ -2214,7 +2253,7 @@ impl Worker {
         match self.asked_part(id) {
             Part::Native => self.cpu_price(id, Part::Native, hit),
             _ => {
-                let native = self.nat[id.0 as usize].0 == 0 && self.nset(id).contains(&id);
+                let native = self.nat[id.0 as usize].0 == 0 && self.nmemo.is(&self.prog, id);
                 self.cpu_price(id, Part::Frame, hit)
                     + if native {
                         self.cpu_price(id, Part::Native, hit)
@@ -2608,7 +2647,9 @@ impl Worker {
             } else {
                 Kind::Rtl
             }
-        } else if self.tune.big && f.kind != FuncKind::Process && crate::native::big(&self.prog, f)
+        } else if self.tune.big
+            && f.kind != FuncKind::Process
+            && crate::native::big(&self.prog, f, &self.nmemo)
         {
             if loop_share(&self.prog, f) >= BIG_LOOP_SHARE {
                 Kind::BigLoop
@@ -2778,7 +2819,7 @@ impl Worker {
         self.prog.func(id).is_some_and(|f| {
             f.parent.is_none()
                 && matches!(f.kind, FuncKind::Function | FuncKind::Procedure)
-                && self.nset(id).contains(&id)
+                && self.nmemo.is(&self.prog, id)
         })
     }
 
@@ -2792,13 +2833,16 @@ impl Worker {
     /// `native_set` says `id` runs on native frames and the generator has not found otherwise:
     /// the part the policy chooses for it (`natural_part`, `tree`).
     fn native_ok(&self, id: FuncId) -> bool {
-        self.nset(id).contains(&id) && !self.refused(id)
+        self.nmemo.is(&self.prog, id) && !self.refused(id)
     }
 
     /// Whether `id` is a compute loop (`compute`), worked out once.
     fn is_compute(&self, id: FuncId) -> bool {
-        *self.compute[id.0 as usize]
-            .get_or_init(|| self.prog.func(id).is_some_and(|f| compute(&self.prog, f)))
+        *self.compute[id.0 as usize].get_or_init(|| {
+            self.prog
+                .func(id)
+                .is_some_and(|f| compute(&self.prog, f, &self.nmemo))
+        })
     }
 
     /// IR instructions of the process `id` is, or is a copy of: what the policy goes by, so the
@@ -3361,7 +3405,7 @@ impl Worker {
         // the payback rule.
         let compute = self.is_compute(root);
         for &(i, p) in &ids[1..] {
-            if compute || p == Part::Native && self.nset(root).contains(&root) {
+            if compute || p == Part::Native && self.nmemo.is(&self.prog, root) {
                 self.compile(i, false, p);
             } else {
                 self.probing = true;
@@ -3937,7 +3981,7 @@ impl Worker {
         let native_done = self.nat.get(id.0 as usize).is_some_and(|n| n.0 != 0)
             && self.nat_by.get(id.0 as usize).is_some_and(|&made| made);
         if part == Part::Both {
-            if !native_done && self.nset(id).contains(&id) {
+            if !native_done && self.nmemo.is(&self.prog, id) {
                 let ok = self.compile(id, sampled, Part::Native);
                 // No native-frame variant: `compile` made its frame-mode code.
                 if self.refused(id) {
@@ -3972,14 +4016,16 @@ impl Worker {
                 cold(seen, self.total, self.tune)
             })
             .flatten();
-        let waived = called_natively(&self.prog, f, id) && !self.refused(id);
+        let waived = called_natively(&self.prog, f, id, &self.nmemo) && !self.refused(id);
         let short = sampled
             .then(|| {
                 // (A function with no native-frame variant is not called natively: no waiver.)
                 crate::rt::too_short(&self.prog, f)
                     .filter(|_| !waived)
                     .or_else(|| fused_search(&self.prog, f))
-                    .or_else(|| too_many_callbacks(&self.prog, f, id, self.tune.wait_same))
+                    .or_else(|| {
+                        too_many_callbacks(&self.prog, f, id, self.tune.wait_same, &self.nmemo)
+                    })
                     .or(few)
             })
             .flatten();
@@ -3996,7 +4042,10 @@ impl Worker {
                 f.code.len(),
                 self.total,
                 if f.kind == FuncKind::Process && why.contains("leave the compiled") {
-                    format!(" [{}]", leave_kinds(&self.prog, f, self.tune.wait_same))
+                    format!(
+                        " [{}]",
+                        leave_kinds(&self.prog, f, self.tune.wait_same, &self.nmemo)
+                    )
                 } else {
                     String::new()
                 }
@@ -4103,11 +4152,11 @@ impl Worker {
                         if loops(&self.prog, f) { ", loops" } else { "" }
                     );
                     let leave = (f.kind == FuncKind::Process)
-                        .then(|| callbacks(&self.prog, f, self.tune.wait_same))
+                        .then(|| callbacks(&self.prog, f, self.tune.wait_same, &self.nmemo))
                         .map_or(String::new(), |(o, t)| {
                             format!(
                                 ", {o} of {t} leave [{}]",
-                                leave_kinds(&self.prog, f, self.tune.wait_same)
+                                leave_kinds(&self.prog, f, self.tune.wait_same, &self.nmemo)
                             )
                         });
                     tr.line(format!(
@@ -6542,68 +6591,72 @@ mod tests {
     /// every path passes counts (`must_calls`), as for a function that runs per call.
     #[test]
     fn calls_on_every_path_are_must_calls() {
-        use yavs_ir::{AddrSpace, Mode, ParamClass, Width};
-        let mut pb = ProgramBuilder::new();
-        let ids: Vec<_> = ["f", "always", "rare", "each"]
-            .iter()
-            .map(|n| pb.declare(n, yavs_ir::FuncKind::Procedure, None))
-            .collect();
-        for &g in &ids[1..] {
-            let mut fb = pb.define(g);
+        // (`rare` on either branch: the answer does not hang on the order of the search.)
+        for rare_first in [true, false] {
+            use yavs_ir::{AddrSpace, Mode, ParamClass, Width};
+            let mut pb = ProgramBuilder::new();
+            let ids: Vec<_> = ["f", "always", "rare", "each"]
+                .iter()
+                .map(|n| pb.declare(n, yavs_ir::FuncKind::Procedure, None))
+                .collect();
+            for &g in &ids[1..] {
+                let mut fb = pb.define(g);
+                fb.stmt(StmtKind::Return, Span::new(FileId(0), 0, 1));
+                // Something of its own, so the optimiser keeps the call.
+                let keep = fb.slot(8, 8);
+                let at = fb.addr(AddrSpace::Frame, keep);
+                fb.emit(Inst::Store {
+                    addr: at,
+                    src: at,
+                    w: Width::B8,
+                });
+                fb.emit(Inst::Ret { v: None });
+                fb.finish();
+            }
+            let mut fb = pb.define(ids[0]);
+            let slot = fb.param("a", Width::B8, ParamClass::Value, Mode::In, None);
+            let (a, b, end) = (fb.block(), fb.block(), fb.block());
             fb.stmt(StmtKind::Return, Span::new(FileId(0), 0, 1));
-            // Something of its own, so the optimiser keeps the call.
-            let keep = fb.slot(8, 8);
-            let at = fb.addr(AddrSpace::Frame, keep);
-            fb.emit(Inst::Store {
-                addr: at,
-                src: at,
+            let p = fb.addr(AddrSpace::Frame, slot);
+            let v = fb.reg(yavs_ir::RegTy::I64);
+            fb.emit(Inst::Load {
+                dst: v,
+                addr: p,
                 w: Width::B8,
             });
+            let zero = fb.int(0);
+            let c = fb.reg(yavs_ir::RegTy::I64);
+            fb.emit(Inst::Cmp {
+                op: yavs_ir::CmpOp::Eq,
+                dst: c,
+                a: v,
+                b: zero,
+            });
+            let call = |fb: &mut yavs_ir::FuncBuilder<'_>, func| {
+                let args = fb.regs(&[]);
+                fb.emit(Inst::Call {
+                    func,
+                    args,
+                    dst: None,
+                });
+            };
+            call(&mut fb, ids[1]);
+            fb.emit(Inst::CondBr { c, t: a, f: b });
+            let (a, b) = if rare_first { (a, b) } else { (b, a) };
+            fb.at(a);
+            call(&mut fb, ids[2]);
+            call(&mut fb, ids[3]);
+            fb.emit(Inst::Br { to: end });
+            fb.at(b);
+            call(&mut fb, ids[3]);
+            fb.emit(Inst::Br { to: end });
+            fb.at(end);
             fb.emit(Inst::Ret { v: None });
             fb.finish();
+            let prog = pb.finish().unwrap();
+            let calls = must_calls(&prog, prog.func(ids[0]).unwrap());
+            assert_eq!(calls, vec![ids[1], ids[3]]);
         }
-        let mut fb = pb.define(ids[0]);
-        let slot = fb.param("a", Width::B8, ParamClass::Value, Mode::In, None);
-        let (a, b, end) = (fb.block(), fb.block(), fb.block());
-        fb.stmt(StmtKind::Return, Span::new(FileId(0), 0, 1));
-        let p = fb.addr(AddrSpace::Frame, slot);
-        let v = fb.reg(yavs_ir::RegTy::I64);
-        fb.emit(Inst::Load {
-            dst: v,
-            addr: p,
-            w: Width::B8,
-        });
-        let zero = fb.int(0);
-        let c = fb.reg(yavs_ir::RegTy::I64);
-        fb.emit(Inst::Cmp {
-            op: yavs_ir::CmpOp::Eq,
-            dst: c,
-            a: v,
-            b: zero,
-        });
-        let call = |fb: &mut yavs_ir::FuncBuilder<'_>, func| {
-            let args = fb.regs(&[]);
-            fb.emit(Inst::Call {
-                func,
-                args,
-                dst: None,
-            });
-        };
-        call(&mut fb, ids[1]);
-        fb.emit(Inst::CondBr { c, t: a, f: b });
-        fb.at(a);
-        call(&mut fb, ids[2]);
-        call(&mut fb, ids[3]);
-        fb.emit(Inst::Br { to: end });
-        fb.at(b);
-        call(&mut fb, ids[3]);
-        fb.emit(Inst::Br { to: end });
-        fb.at(end);
-        fb.emit(Inst::Ret { v: None });
-        fb.finish();
-        let prog = pb.finish().unwrap();
-        let calls = must_calls(&prog, prog.func(ids[0]).unwrap());
-        assert_eq!(calls, vec![ids[1], ids[3]]);
     }
 
     #[test]
@@ -6670,7 +6723,11 @@ mod tests {
         fb.emit(Inst::Br { to: head });
         fb.finish();
         let prog = pb.finish().unwrap();
-        assert!(compute(&prog, prog.func(f).unwrap()));
+        assert!(compute(
+            &prog,
+            prog.func(f).unwrap(),
+            &crate::native::NativeMemo::default()
+        ));
     }
 
     /// A process whose activation (after its `Suspend`) runs `ops` inline additions, an address
@@ -6810,7 +6867,13 @@ mod tests {
     fn a_process_that_leaves_its_compiled_code_often_stays_interpreted() {
         for (ops, outs, refused) in [(100, 5, false), (50, 9, true), (0, 1, true)] {
             let (prog, f) = process(ops, outs);
-            let why = too_many_callbacks(&prog, prog.func(f).unwrap(), f, false);
+            let why = too_many_callbacks(
+                &prog,
+                prog.func(f).unwrap(),
+                f,
+                false,
+                &crate::native::NativeMemo::default(),
+            );
             assert_eq!(why.is_some(), refused, "{ops} {outs}: {why:?}");
         }
     }
@@ -6855,8 +6918,13 @@ mod tests {
         let prog = pb.finish().unwrap();
         let p = prog.func(f).unwrap();
         assert_eq!(yavs_interp::static_wait(&prog, p, 1).len(), 1);
-        assert!(too_many_callbacks(&prog, p, f, false).is_some());
-        assert_eq!(too_many_callbacks(&prog, p, f, true), None);
+        assert!(
+            too_many_callbacks(&prog, p, f, false, &crate::native::NativeMemo::default()).is_some()
+        );
+        assert_eq!(
+            too_many_callbacks(&prog, p, f, true, &crate::native::NativeMemo::default()),
+            None
+        );
     }
 
     /// The signal operations compiled code answers in place (reads, `'event`, the wait that ends an
@@ -6904,7 +6972,13 @@ mod tests {
             fb.emit(Inst::Br { to: body });
             fb.finish();
             let prog = pb.finish().unwrap();
-            let why = too_many_callbacks(&prog, prog.func(f).unwrap(), f, false);
+            let why = too_many_callbacks(
+                &prog,
+                prog.func(f).unwrap(),
+                f,
+                false,
+                &crate::native::NativeMemo::default(),
+            );
             assert_eq!(why.is_some(), refused, "{inplace}: {why:?}");
         }
     }

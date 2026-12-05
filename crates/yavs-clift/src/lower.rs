@@ -36,7 +36,7 @@ use yavs_ir::{
     MemoArg, Program, Reg, Width,
 };
 use yavs_rt::native::{
-    Arg, call_fits, closed_frame, ieee_fast, ieee_layout, native_set, uniform_regs,
+    Arg, NativeMemo, call_fits, closed_frame, ieee_fast, ieee_layout, uniform_regs,
 };
 use yavs_rt::regs::Live;
 use yavs_rt::rt::*;
@@ -196,8 +196,8 @@ pub struct Jit {
     /// Per function: its native-frame variant, or `None` when it has none.
     natives: HashMap<FuncId, Option<Rc<NatInfo>>>,
     building: HashSet<FuncId>,
-    /// `native_set` of a function alone, once asked.
-    nsets: HashMap<FuncId, Rc<HashSet<FuncId>>>,
+    /// Whether a function is in its own `native_set`, once asked.
+    nmemo: NativeMemo,
     /// Every call of a native-frame function goes through `Mem::ntab`, none is direct or inlined
     /// (`YAVS_CLIFT_NTAB=1`: tests of the mixed tiers, where the callee may be LLVM's).
     via_ntab: bool,
@@ -217,6 +217,8 @@ pub struct Jit {
     /// (`missed` says one was not), and a failure is not remembered as "no variant".
     cached_only: bool,
     missed: bool,
+    /// Cranelift's key of the body the last `NOT_CACHED` answer was for, for its pre-key entry.
+    missed_clif: Option<[u8; 32]>,
     /// Frame-mode code by its body and the functions and data it refers to: the copies of a process
     /// that are the same code share one definition.
     bodies: HashMap<String, ClifId>,
@@ -874,7 +876,7 @@ impl Jit {
             pin,
             natives: HashMap::new(),
             building: HashSet::new(),
-            nsets: HashMap::new(),
+            nmemo: NativeMemo::default(),
             via_ntab: flag("YAVS_CLIFT_NTAB", "0") == "1",
             perfmap: (flag("YAVS_CLIFT_PERFMAP", "0") == "1").then_some(stubs),
             allowed: None,
@@ -882,6 +884,7 @@ impl Jit {
             frames: HashMap::new(),
             cached_only: false,
             missed: false,
+            missed_clif: None,
             bodies: HashMap::new(),
             pre_target,
             sub_now: None,
@@ -982,9 +985,13 @@ impl Jit {
         };
         let mut kv = crate::cache::Kv::new(store);
         let isa = self.module.isa();
-        if self.cached_only && !kv.has(isa, &ctx.func) {
-            self.missed = true;
-            return Err(NOT_CACHED.into());
+        if self.cached_only {
+            let clif = crate::cache::clif_key(isa, &ctx.func);
+            if !crate::cache::has_code(&clif) {
+                self.missed = true;
+                self.missed_clif = Some(clif);
+                return Err(NOT_CACHED.into());
+            }
         }
         let hit = ctx
             .compile_with_cache(isa, &mut kv, &mut Default::default())
@@ -1032,14 +1039,6 @@ impl Jit {
         self.allowed = Some(ids.iter().copied().collect());
     }
 
-    /// `native_set` of `id` alone.
-    fn nset(&mut self, prog: &Program, id: FuncId) -> Rc<HashSet<FuncId>> {
-        self.nsets
-            .entry(id)
-            .or_insert_with(|| Rc::new(native_set(prog, [id])))
-            .clone()
-    }
-
     /// The native-frame variant of `id`, made on first use.
     fn native_of(&mut self, prog: &Program, id: FuncId, forced: bool) -> NatVar {
         if !self.native_on {
@@ -1069,7 +1068,7 @@ impl Jit {
         let f = prog.func(id)?;
         let dump = std::env::var_os("YAVS_CLIFT_DUMP").is_some();
         // The functions that run on native frames are the LLVM tier's rule (`native_set`).
-        if f.code.is_empty() || !self.nset(prog, id).contains(&id) {
+        if f.code.is_empty() || !self.nmemo.is(prog, id) {
             if dump {
                 eprintln!(
                     "no native variant of {id} {}: not in the native set",
@@ -1213,18 +1212,8 @@ impl Jit {
     ) -> Result<Built, Error> {
         // The callees that run on native frames (the LLVM tier's rule): called directly when
         // they have a variant in this module, else through `Mem::ntab`. A native variant is made
-        // only when every such callee can be called.
-        let nc = if native {
-            self.nset(prog, id)
-        } else {
-            Rc::new(native_set(
-                prog,
-                std::iter::once(id).chain(f.code.iter().filter_map(|i| match *i {
-                    Inst::Call { func, .. } | Inst::CallProt { func, .. } => Some(func),
-                    _ => None,
-                })),
-            ))
-        };
+        // only when every such callee can be called. (A native variant's callees are all in
+        // `native_set`, the frame-mode code's are where they are in their own.)
         let tag = prog.copy_tag(id).unwrap_or(u64::from(id.0));
         let route = self
             .allowed
@@ -1240,7 +1229,7 @@ impl Jit {
             let Some(g) = prog.func(func) else { continue };
             // (A copy's frame stands for its process's: what is nested in the process is nested in it.)
             if nats.contains_key(&func)
-                || !nc.contains(&func)
+                || !self.nmemo.is(prog, func)
                 || !call_fits(f, prog.base_of(id), g, args, prot)
             {
                 continue;
@@ -1306,6 +1295,15 @@ impl Jit {
             }
             if let Some(b) = linked(self, &stored)? {
                 return Ok(b);
+            }
+            // The entry names code the store does not have: a probe needs no body to say so. (The
+            // store is asked again every time, so code compiled since is found.)
+            if self.cached_only
+                && let Some(Pre::Code { clif, .. }) = &stored
+                && !crate::cache::has_code(clif)
+            {
+                self.missed = true;
+                return Err(NOT_CACHED.into());
             }
         }
         crate::cache::note_lowered(id.0, native);
@@ -1399,6 +1397,22 @@ impl Jit {
             Ok(k) => k,
             Err(e) => {
                 if e == NOT_CACHED {
+                    // The pre-key's entry names the code even so: the next probe skips the body.
+                    let missed = self.missed_clif.take();
+                    let now = now.or_else(|| {
+                        let (k, (names, stepped, _), clif) = (pre.as_ref()?, late?, missed?);
+                        Some((
+                            k,
+                            Pre::Code {
+                                clif,
+                                names,
+                                stepped,
+                            },
+                        ))
+                    });
+                    if let Some((k, now)) = &now {
+                        crate::cache::pre_note(k, stored.as_ref(), now, &f.name, id.0, native);
+                    }
                     return Err(e);
                 }
                 // A Cranelift error (the verifier is on in debug builds) is a bug of the lowering:

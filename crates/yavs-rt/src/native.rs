@@ -28,8 +28,8 @@ const BIG_MIN: usize = 300;
 const COMPUTE_MAX: usize = 1500;
 
 /// Whether `f` is large: `--tier=auto` prices it as `Kind::Big` or `Kind::BigLoop`.
-pub fn big(prog: &Program, f: &Func) -> bool {
-    f.code.len() >= BIG_MIN && (f.code.len() >= COMPUTE_MAX || !crate::auto::compute(prog, f))
+pub fn big(prog: &Program, f: &Func, nm: &NativeMemo) -> bool {
+    f.code.len() >= BIG_MIN && (f.code.len() >= COMPUTE_MAX || !crate::auto::compute(prog, f, nm))
 }
 
 /// Which code of a function `compile_one` makes.
@@ -366,6 +366,71 @@ pub fn native_set(
     }
 }
 
+/// Whether each function is in its own `native_set` (`native_set(prog, [id]).contains(&id)`), kept:
+/// a search stops at functions already known, so a run walks each function once, not once per
+/// link that asks (the answer of a function depends only on what it reaches).
+#[derive(Default)]
+pub struct NativeMemo(std::cell::RefCell<std::collections::HashMap<FuncId, bool>>);
+
+impl NativeMemo {
+    pub fn is(&self, prog: &Program, id: FuncId) -> bool {
+        if let Some(&b) = self.0.borrow().get(&id) {
+            return b;
+        }
+        let mut known = self.0.borrow_mut();
+        let mut set = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = vec![id];
+        while let Some(x) = todo.pop() {
+            if known.contains_key(&x) || !seen.insert(x) {
+                continue;
+            }
+            let Some(f) = prog.func(x).filter(|f| native_local(prog, f)) else {
+                continue;
+            };
+            set.insert(x);
+            todo.extend(f.code.iter().filter_map(call_of).map(|c| c.0));
+        }
+        // `native_set`'s pruning, with the known functions fixed.
+        loop {
+            let out: Vec<FuncId> = set
+                .iter()
+                .copied()
+                .filter(|&x| {
+                    prog.func(x).is_none_or(|f| {
+                        f.code.iter().filter_map(call_of).any(|(func, args, prot)| {
+                            !(set.contains(&func) || known.get(&func) == Some(&true))
+                                || prog
+                                    .func(func)
+                                    .is_none_or(|g| !call_fits(f, x, g, args, prot))
+                        })
+                    })
+                })
+                .collect();
+            if out.is_empty() {
+                break;
+            }
+            for x in out {
+                set.remove(&x);
+            }
+        }
+        for x in seen {
+            known.insert(x, set.contains(&x));
+        }
+        set.contains(&id)
+    }
+
+    /// The functions `f` calls that run on native frames once compiled (a call of one is direct).
+    pub fn calls(&self, prog: &Program, f: &Func) -> std::collections::HashSet<FuncId> {
+        f.code
+            .iter()
+            .filter_map(call_of)
+            .map(|c| c.0)
+            .filter(|&c| self.is(prog, c))
+            .collect()
+    }
+}
+
 /// The byte ranges of the slots of `f` (`id`) when no address of its frame can leave its own
 /// code, so nothing else can ask for them by frame index (`Mem::nslots`): no function is nested
 /// in it, every address of the frame is made once (`AddrOf`, a preload) and used only as the
@@ -578,5 +643,94 @@ mod local_tests {
             super::native_local(&prog, orig),
             "the original keeps its answer"
         );
+    }
+    /// `NativeMemo` answers as `native_set` of the function alone, in any order of questions
+    /// (a search stops at known functions, true or false): chains, a bad callee, cycles.
+    #[test]
+    fn the_memo_answers_as_native_set() {
+        use yavs_ir::{AddrSpace, Mode, ParamClass, RegTy, Width};
+        let mut pb = ProgramBuilder::new();
+        let names = ["a", "b", "c", "d", "e", "r1", "r2", "r3", "r4", "x"];
+        let ids: Vec<_> = names
+            .iter()
+            .map(|n| pb.declare(n, FuncKind::Function, None))
+            .collect();
+        // (`e` calls itself: never inlined into `d`.)
+        let calls: [&[usize]; 10] = [
+            &[1, 2],
+            &[2],
+            &[],
+            &[4],
+            &[4],
+            &[6],
+            &[5, 4],
+            &[8],
+            &[7],
+            &[0, 3],
+        ];
+        // Each `f(a)` returns `a` plus what its callees return for `a` (nothing to fold away).
+        for (k, cs) in calls.iter().enumerate() {
+            let mut fb = pb.define(ids[k]);
+            let s = fb.param("a", Width::B8, ParamClass::Value, Mode::In, None);
+            fb.stmt(StmtKind::Return, Span::new(FileId(0), 0, 1));
+            // (`e`'s frame is too big for a native one.)
+            if names[k] == "e" {
+                fb.slot(super::NC_SLOTS + 8, 8);
+            }
+            let p = fb.addr(AddrSpace::Frame, s);
+            let mut acc = fb.reg(RegTy::I64);
+            fb.emit(Inst::Load {
+                dst: acc,
+                addr: p,
+                w: Width::B8,
+            });
+            let a = acc;
+            for &c in *cs {
+                let args = fb.regs(&[a]);
+                let r = fb.reg(RegTy::I64);
+                fb.emit(Inst::Call {
+                    func: ids[c],
+                    args,
+                    dst: Some(r),
+                });
+                let sum = fb.reg(RegTy::I64);
+                fb.emit(Inst::Bin {
+                    op: yavs_ir::IntOp::Add,
+                    dst: sum,
+                    a: acc,
+                    b: r,
+                });
+                acc = sum;
+            }
+            fb.emit(Inst::Ret { v: Some(acc) });
+            fb.finish();
+        }
+        let prog = pb.finish().unwrap();
+        let want: Vec<bool> = ids
+            .iter()
+            .map(|&i| super::native_set(&prog, [i]).contains(&i))
+            .collect();
+        assert_eq!(
+            want,
+            [
+                true, true, true, false, false, false, false, true, true, false
+            ]
+        );
+        let orders: [Vec<usize>; 3] = [
+            (0..10).collect(),
+            (0..10).rev().collect(),
+            vec![4, 3, 6, 9, 5, 0, 8, 1, 2, 7],
+        ];
+        for order in orders {
+            let m = super::NativeMemo::default();
+            for &k in &order {
+                assert_eq!(
+                    m.is(&prog, ids[k]),
+                    want[k],
+                    "{} in order {order:?}",
+                    names[k]
+                );
+            }
+        }
     }
 }

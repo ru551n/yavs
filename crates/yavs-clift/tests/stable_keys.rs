@@ -191,3 +191,60 @@ fn the_lists_are_stored_from_another_thread_once() {
     yavs_clift::set_cache(None);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A probe that misses (`cached_only`) leaves a pre-key entry, so the next probe misses without
+/// lowering; code compiled later, by this process or another on the same store, is found by the
+/// next probe all the same (the entry names the code, the store is asked each time).
+#[test]
+fn a_miss_is_remembered_without_hiding_code_compiled_later() {
+    let _one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = std::env::temp_dir().join(format!("yavs_probe_miss_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("scratch");
+    yavs_clift::set_cache(Some(&tmp));
+    let (mut prog, caller, inc) = program(3);
+    prog.identity = Some("probe miss".into());
+    let f = prog.func(caller).expect("the function");
+    // (Under the pre-key check, on in debug builds, every body is lowered and compared with its
+    // entry instead: that run checks the entries a miss writes.)
+    let check = std::env::var("YAVS_CLIFT_PREKEY_CHECK")
+        .map_or(cfg!(debug_assertions), |v| !v.is_empty() && v != "0");
+    let probe = |g: &mut First| {
+        g.tree(&[caller, inc]);
+        g.cached_only(true);
+        let r = g.compile(&prog, caller, f, Part::Native);
+        g.cached_only(false);
+        r.is_ok()
+    };
+
+    // A probe of an empty store lowers, misses and stores nothing compiled.
+    let lowered = yavs_clift::lowered();
+    assert!(!probe(&mut First::new().expect("a code generator")));
+    assert!(yavs_clift::lowered() > lowered, "the first probe lowers");
+    assert_eq!(compiled(&tmp), 0);
+    // The next run's probe misses with no body made.
+    let lowered = yavs_clift::lowered();
+    assert!(!probe(&mut First::new().expect("a code generator")));
+    assert!(
+        check || yavs_clift::lowered() == lowered,
+        "a known miss lowers again"
+    );
+
+    // A run that keeps probing while another compiles into the same store: its next probe links.
+    let mut a = First::new().expect("a code generator");
+    assert!(!probe(&mut a));
+    compile(&prog, caller, &[caller, inc]);
+    assert!(compiled(&tmp) >= 2, "caller and callee stored");
+    let (hits, _) = yavs_clift::cache_stats();
+    assert!(probe(&mut a), "code compiled meanwhile is hidden");
+    assert!(yavs_clift::cache_stats().0 > hits);
+    // And so does the next run, with nothing lowered.
+    let lowered = yavs_clift::lowered();
+    assert!(probe(&mut First::new().expect("a code generator")));
+    assert!(check || yavs_clift::lowered() == lowered, "a hit lowers");
+
+    yavs_clift::set_cache(None);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

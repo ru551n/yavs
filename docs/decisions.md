@@ -18417,3 +18417,14 @@ count (Cranelift without its optimiser: 18 percent more code, 7.6 percent more i
   and 1.1 to 1.3 percent fewer cycles; the cycle mode with two-state 0.9 percent fewer instructions, cycles within the
   A/A band. Total code size is level: the stores moved to the slow paths.
 - **Who decided.** Agent, under the orchestrator's go for the code-size lead (2026-12-04).
+
+## Cheaper links under --tier=auto (yavs-clift `lower.rs` `cache.rs`, yavs-rt `native.rs` `auto.rs`, 2026-12-05)
+
+Written by Claude.
+
+- **Why.** On a settled warm run that compiles nothing, the compile thread was still about 7 percent of a short testbench's instructions, and under `--tier-compile=wait` the simulation waits for it. A fifth of it lowered bodies that were never used; native-frame membership and must-calls were worked out again at every look.
+- **A probe's miss is remembered.** A probe (`Generator::cached_only`) of frame-mode code that was never compiled lowered the body, hashed it, found nothing and returned `NOT_CACHED` before the pre-key entry was written, so every run did it again (and lowered the native callees' bodies for the inliner). The miss now writes the entry (the Cranelift key from the probe's own look-up, the names, the stepped kinds), and a later probe that cannot link by it asks the store for the code the entry names (`cache::has_code`) and answers `NOT_CACHED` with no body. The store is asked every time, so code compiled later, by this run or another process on the same store, is found by the next probe; the entry is the one a compile writes. Test `stable_keys.rs` `a_miss_is_remembered_without_hiding_code_compiled_later`.
+- **Native-frame membership once per function.** `called_natively`, `calls_native` and the code generator's frame-mode builds ran `native_set` again at every call. Whether a function is in its own `native_set` depends only on what it reaches, so `NativeMemo` keeps the answer per function and a search stops at functions already known (true or false). Test `native.rs` `the_memo_answers_as_native_set` (three orders of questions over cycles and a callee that cannot run natively).
+- **Must-calls in one pass.** `must_calls` searched the body once per distinct callee; it is now one forward must-analysis over bit sets of the callees (meet is intersection at joins, exits intersected), the same answer.
+- **Measured** (instructions of all threads, alternated pairs against an A/A pair, all tests passing): the test runner's VHDL suites level to -0.7 percent on warm passes (inside the A/A band, short tests level), the module suites of a larger accelerator design -0.4 to -1.6 percent warm, the verification library's suite about -0.4 percent warm, cold first runs level.
+- **Not done.** `try_finish_recompile` (Cranelift's decode of stored code, about a tenth of the thread's link work) is inside Cranelift. The adapters `c<id>` still go through the body's key. Store reads still map small entries.

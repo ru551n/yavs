@@ -4041,11 +4041,16 @@ impl Elab<'_> {
                             keep.push(l.clone());
                             continue;
                         }
-                        let v = self
-                            .m
-                            .eval(self.db, l.sig, Some(s))
-                            .ok()
-                            .and_then(|v| v.as_int());
+                        // One on a logic value other than `0`/`1` may hold otherwise in two-state
+                        // code (#1215): not known.
+                        let v = if self.meta_args(s, l.sig) {
+                            None
+                        } else {
+                            self.m
+                                .eval(self.db, l.sig, Some(s))
+                                .ok()
+                                .and_then(|v| v.as_int())
+                        };
                         match v {
                             Some(v) if (v == 1) != l.eq => never = true,
                             _ => {}
@@ -4298,6 +4303,11 @@ impl Elab<'_> {
         if shape.len() == 0 || self.db.base(self.db.exprs[x].subtype) != shape.ty() {
             return None;
         }
+        // A call on a logic value other than `0`/`1` (`G = 'H'`) gives another value in two-state
+        // code (A65, #1215): the lowered process computes it.
+        if self.meta_args(s, x) {
+            return None;
+        }
         let v = self.static_val(s, x)?;
         let db: &Db = self.db;
         let vals = match (&v, shape) {
@@ -4313,6 +4323,29 @@ impl Elab<'_> {
             yavs_kernel::Value::Logic(l) => Some(l),
             _ => None,
         }
+    }
+
+    /// Whether static expression `x` holds a call with an argument whose value is a `std_ulogic`
+    /// or an array of it with an element other than `'0'`/`'1'`.
+    fn meta_args(&mut self, s: ScopeId, x: ExprId) -> bool {
+        let db: &Db = self.db;
+        let mut args = Vec::new();
+        db.walk_expr(x, &mut |e| {
+            if let ExprKind::Call { args: a, .. } = &db.exprs[e].kind {
+                args.extend(a.iter().filter_map(|a| match a.actual {
+                    Actual::Expr(y) => Some(y),
+                    _ => None,
+                }));
+            }
+        });
+        args.retain(|&y| {
+            let t = db.base(db.exprs[y].subtype);
+            db.is_std_ulogic(t)
+                || matches!(&db.types[t].kind, TypeKind::Array { elem, .. }
+                    if db.is_std_ulogic(db.base(*elem)))
+        });
+        args.into_iter()
+            .any(|y| self.static_val(s, y).is_some_and(|v| !clean01(&v)))
     }
 
     /// The gate of a concurrent `target <= a op b;` or `target <= not a;` (not guarded or
@@ -7584,5 +7617,19 @@ fn dynamic_in(db: &Db, c: &yavs_sem::types::Constraint) -> bool {
         }
         Constraint::Record { elems } => elems.iter().any(|(_, c)| dynamic_in(db, c)),
         Constraint::None | Constraint::FromObject { .. } => false,
+    }
+}
+
+/// Whether a `std_ulogic` value holds only `'0'` and `'1'`.
+fn clean01(c: &Val) -> bool {
+    use yavs_sem::stat::Elems;
+    match c {
+        Val::Enum(p) => matches!(p, 2 | 3),
+        Val::Array(a) => match &a.elems {
+            Elems::Bytes(b) => b.iter().all(|&x| matches!(x, 2 | 3)),
+            Elems::Runs(r) => r.iter().all(|(_, v)| clean01(v)),
+        },
+        Val::Record(f) => f.iter().all(clean01),
+        _ => true,
     }
 }

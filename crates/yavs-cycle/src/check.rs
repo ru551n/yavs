@@ -1704,7 +1704,7 @@ impl Cx<'_> {
     }
 
     /// Whether argument `a` folds to a `std_ulogic` value holding a metavalue.
-    fn meta_arg(&mut self, a: &yavs_sem::hir::Arg) -> bool {
+    fn meta_arg(&mut self, a: &yavs_sem::hir::Arg, which: &[u32]) -> bool {
         let db = self.db;
         let &Actual::Expr(x) = &a.actual else {
             return false;
@@ -1721,20 +1721,27 @@ impl Cx<'_> {
         {
             return false;
         }
-        self.fold(x).is_some_and(|c| holds_meta(&c))
+        self.fold(x).is_some_and(|c| holds_meta(&c, which))
     }
 
     fn fold_raw(&mut self, x: ExprId) -> Option<ConstValue> {
         let (db, e) = (self.db, self.e);
+        // As the lowering (`lower::fold_raw`): in a two-state region a call analysis folded on an
+        // `'L'` or `'H'` argument is not its value (#1215), nor one elaboration evaluated on a
+        // metavalue argument, which holds its `--init-x` bits (#1202).
+        let two = crate::region::two_state() && !crate::region::in_top_scope(e, self.p.scope);
+        if two
+            && let ExprKind::Call { args, .. } = &db.exprs[x].kind
+            && args.iter().any(|a| self.meta_arg(a, &[6, 7]))
+        {
+            return None;
+        }
         if let Some(v) = db.value(x) {
             return Some(v.clone());
         }
-        // In a two-state region a metavalue argument holds its `--init-x` bits, as the lowering
-        // reads it (`lower::meta_arg`): a call elaboration evaluated on it is not its value (#1202).
-        if crate::region::two_state()
-            && !crate::region::in_top_scope(e, self.p.scope)
+        if two
             && let ExprKind::Call { args, .. } = &db.exprs[x].kind
-            && args.iter().any(|a| self.meta_arg(a))
+            && args.iter().any(|a| self.meta_arg(a, &[0, 1, 4, 5, 8]))
         {
             return None;
         }
@@ -4217,15 +4224,16 @@ fn add_layout(
 
 /// Whether a `std_ulogic` value holds a metavalue (`'U'`, `'X'`, `'Z'`, `'W'`, `'-'`; positions
 /// are the codes).
-fn holds_meta(c: &ConstValue) -> bool {
-    let meta = |p: u32| matches!(p, 0 | 1 | 4 | 5 | 8);
+/// Whether `c` holds one of the `std_ulogic` codes `which`.
+fn holds_meta(c: &ConstValue, which: &[u32]) -> bool {
+    let meta = |p: u32| which.contains(&p);
     match c {
         ConstValue::Enum(p) => meta(*p),
         ConstValue::Array(a) => match &a.elems {
             Elems::Bytes(bs) => bs.iter().any(|&b| meta(u32::from(b))),
-            Elems::Runs(rs) => rs.iter().any(|(_, v)| holds_meta(v)),
+            Elems::Runs(rs) => rs.iter().any(|(_, v)| holds_meta(v, which)),
         },
-        ConstValue::Record(fs) => fs.iter().any(holds_meta),
+        ConstValue::Record(fs) => fs.iter().any(|f| holds_meta(f, which)),
         _ => false,
     }
 }

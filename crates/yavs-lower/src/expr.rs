@@ -948,6 +948,29 @@ impl<'a> Fx<'a, '_> {
         }
     }
 
+    /// `--two-state`: `id` is a call with an argument analysis folded to a `std_ulogic` value or
+    /// array holding an `'L'` or `'H'`.
+    fn two_hl_args(&self, id: ExprId) -> bool {
+        let db = self.db;
+        let ExprKind::Call { args, .. } = &db.exprs[id].kind else {
+            return false;
+        };
+        args.iter().any(|a| {
+            let Actual::Expr(x) = a.actual else {
+                return false;
+            };
+            let t = db.base(db.exprs[x].subtype);
+            let logic = db.is_std_ulogic(t)
+                || matches!(&db.types[t].kind, TypeKind::Array { elem, .. }
+                    if db.is_std_ulogic(db.base(*elem)));
+            let c = db.exprs[x].value.or(match db.exprs[x].kind {
+                ExprKind::Const(c) => Some(c),
+                _ => None,
+            });
+            logic && c.is_some_and(|c| two_hl(&db.consts[c]).is_some())
+        })
+    }
+
     /// `--two-state`: the `std_ulogic` code `code` as `LOp::To01` maps an element.
     fn two_code(&mut self, code: Reg) -> Reg {
         // `1` (3) and `H` (7) are the codes with both low bits set.
@@ -1150,6 +1173,9 @@ impl<'a> Fx<'a, '_> {
         let folded = e.value.filter(|&c| {
             !matches!(e.kind, ExprKind::Aggregate { .. }) || !holds_null_array(&db.consts[c])
         });
+        // `--two-state`: a call analysis folded on an `'L'` or `'H'` argument (`C = 'H'`) runs on
+        // the `0` and `1` two-state code reads them as (A65, #1215), as the region does.
+        let folded = folded.filter(|_| !(self.two && self.two_hl_args(id)));
         if let Some(c) = folded {
             let v = self.konst_checked(&db.consts[c], e.subtype, span)?;
             // A folded constant keeps the bounds of its subtype, element bounds too, not those

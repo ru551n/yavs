@@ -18179,7 +18179,11 @@ neighbouring blocks had different address values and Cranelift's alias analysis 
   `--two-state`. `'L'` and `'H'` are no metavalues: compared, they are `0` and `1` as everywhere below the top
   (A65), in both modes: the normal mode maps a kept literal's `'L'`/`'H'` (`two_hl`), a scalar `case` takes the
   first choice naming the value either way (`'H'` before `'1'`), and an array `case` keys `"HL"` as `"10"` (#1215,
-  before which the normal mode kept them as written and `x = 'H'` was always false there).
+  before which the normal mode kept them as written and `x = 'H'` was always false there). A call with an `'L'`/`'H'`
+  argument is not taken from analysis's nine-valued fold (`C = 'H'`, `Fx::two_hl_args`, region `Lx::fold_raw`, check
+  `fold_raw`), and elaboration does not fold a static condition or value with a call on a logic argument other than
+  `0`/`1` into a kernel-native statement or a skipped wake (`Walker::meta_args` in `lit_value` and `idle_parts`: the
+  idle analysis dropped the wakes of a read it judged dead on the nine-valued value, so the process stopped running).
 - **Normal-mode `--two-state` is a diagnostic mode** (user decision A72, 2026-11-23): `--cycle` and `--two-state`
   stay orthogonal; without `--cycle` the option separates differences caused by values from those caused by
   scheduling, and its speed goal is parity with the default, not a gain. No one-plane code path in the tiers (an

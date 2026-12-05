@@ -819,3 +819,48 @@ fn l_and_h_literals_compare_as_0_and_1_in_both_modes() {
         "{err}"
     );
 }
+
+/// #1215: a comparison of a constant or generic with an `'L'`, `'H'` or metavalue literal, which
+/// analysis or elaboration could fold with nine values, gives what two-state code gives: a
+/// constant `'1'` equals `'H'`, a vector `"10"` equals `"HL"`, a generic `'X'` read from outside
+/// is `0` (a named constant `'X'` keeps its meaning), concurrent (whose kernel-native forms and
+/// skipped wakes rest on such folds) and in a process, in both modes, on every tier, with every
+/// `--init-x`, and with the skipped wakes checked.
+#[test]
+fn folded_comparisons_with_l_and_h_take_two_state_values() {
+    let dir = tempdir("twostate-hlfold");
+    analyze(&dir, "hlfold.vhd");
+    let run = |flags: &[&str], want: &str| {
+        let mut args = vec!["--color", "never", "run", "--work=work:lib"];
+        args.extend(flags);
+        args.push("hlfold");
+        let o = Command::new(env!("CARGO_BIN_EXE_yavs"))
+            .current_dir(&dir)
+            .env("YAVS_STD_CACHE", "off")
+            .env("YAVS_TWO_CHECK", "1")
+            .env("YAVS_IDLE_SKIP", "check")
+            .args(&args)
+            .output()
+            .expect("run yavs");
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            o.status.success() && out.contains(want),
+            "{flags:?}: {out}{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    for t in tiers() {
+        run(&t, "o=aaaccc p=aaaccc");
+        for scope in ["--two-state", "--two-state=hlfold"] {
+            for fill in [None, Some("--init-x=1")] {
+                for cycle in [None, Some("--cycle")] {
+                    let mut flags = vec![scope];
+                    flags.extend(&t);
+                    flags.extend(fill);
+                    flags.extend(cycle);
+                    run(&flags, "o=cccaca p=cccaca");
+                }
+            }
+        }
+    }
+}

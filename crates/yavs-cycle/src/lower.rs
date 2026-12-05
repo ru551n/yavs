@@ -4716,6 +4716,14 @@ impl Lx<'_> {
 
     fn fold_raw(&self, x: ExprId) -> Option<ConstValue> {
         let db = self.db;
+        // In a two-state region `'L'` and `'H'` are `0` and `1` (A65): a call analysis folded on
+        // one (`C = 'H'`, `C` a constant `'1'`) is not its value there (#1215).
+        if self.meta_joins()
+            && let ExprKind::Call { args, .. } = &db.exprs[x].kind
+            && args.iter().any(|a| self.meta_arg(a, &[6, 7]))
+        {
+            return None;
+        }
         if let Some(c) = db.exprs[x].value {
             return Some(db.consts[c].clone());
         }
@@ -4723,7 +4731,7 @@ impl Lx<'_> {
         // mode maps it: a call elaboration evaluated on the metavalue itself is not its value.
         if self.meta_joins()
             && let ExprKind::Call { args, .. } = &db.exprs[x].kind
-            && args.iter().any(|a| self.meta_arg(a))
+            && args.iter().any(|a| self.meta_arg(a, &[0, 1, 4, 5, 8]))
         {
             return None;
         }
@@ -6021,7 +6029,7 @@ impl Lx<'_> {
     }
 
     /// Whether argument `a` folds to a logic value holding a metavalue.
-    fn meta_arg(&self, a: &yavs_sem::hir::Arg) -> bool {
+    fn meta_arg(&self, a: &yavs_sem::hir::Arg, which: &[u8]) -> bool {
         let Actual::Expr(x) = a.actual else {
             return false;
         };
@@ -6033,7 +6041,7 @@ impl Lx<'_> {
         let was = self.probing.replace(true);
         let meta = self.fold(x).is_some_and(|c| {
             self.codes(t, &c)
-                .is_ok_and(|(cs, _)| cs.iter().any(|c| matches!(c, 0 | 1 | 4 | 5 | 8)))
+                .is_ok_and(|(cs, _)| cs.iter().any(|c| which.contains(c)))
         });
         self.probing.set(was);
         meta

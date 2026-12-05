@@ -71,7 +71,8 @@ partly inside it is an error (E2123).
   ``x ?= 'X'`` is ``'0'``, and a ``case`` choice ``when "0X"`` is never taken. A ``'-'`` in ``std_match``, ``?=``,
   ``?/=`` or a ``case?`` choice matches anything. ``'L'`` and ``'H'`` are no metavalues: compared, they are ``'0'``
   and ``'1'``, so ``x = 'H'`` holds when ``x`` is ``1`` and a ``case`` choice ``when "HL"`` is taken for ``"10"`` (of
-  two choices naming the same value, ``'H'`` and ``'1'``, the first is taken). The region does the same.
+  two choices naming the same value, ``'H'`` and ``'1'``, the first is taken), also where both sides are constants
+  or generics (``C = 'H'`` holds for a constant ``C`` of ``'1'``). The region does the same.
   Only a literal or constant the comparison names itself keeps its meaning: a pattern passed to a subprogram (as
   ``match_f(insn, table(i).pattern)``) or copied into a variable or signal has taken its ``--init-x`` bits by the
   time the subprogram compares it. A matcher of its own that tests ``p(i) = '1' or p(i) = '0'`` to skip the ``'-'``

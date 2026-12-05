@@ -1526,7 +1526,13 @@ impl<'a> Lowerer<'a> {
         let i: Image = yavs_diag::sharing(buffer, || {
             yavs_ir::lazy_bodies(|| postcard::from_bytes(image).ok())
         })?;
-        if i.opts != opts {
+        // `two_clean` is not stored and lowering never reads it (the clean sets it allows are set
+        // per architecture and keyed): an image serves runs with it on and off.
+        if (LowerOptions {
+            two_clean: opts.two_clean,
+            ..i.opts
+        }) != opts
+        {
             return None;
         }
         Some(Lowerer {

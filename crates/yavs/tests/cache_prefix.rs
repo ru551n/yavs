@@ -283,6 +283,8 @@ fn closures_share_the_lowered_library_and_its_state() {
         let more: &[&str] = if i % 2 == 0 { &[] } else { &["--threads=4"] };
         let r = l.run(t, more);
         assert!(note(&r, "hit prefix lib "), "{t}: {r:?}");
+        // Also without elaboration-time calls (no session): the run's lowering options match.
+        assert!(!note(&r, "does not decode"), "{t}: {r:?}");
         assert!(!note(&r, "store prefix lib "), "{t}: {r:?}");
         assert_eq!(visible(&r), plain[i], "{t}");
         for kind in ["libinit", "libopt"] {

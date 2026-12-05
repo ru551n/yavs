@@ -114,3 +114,58 @@ fn subprograms_that_read_a_library_package_name_do_not_depend_on_the_design() {
     assert!(l.context_dependent().is_empty());
     assert_eq!(l.context_users(), 0);
 }
+
+/// `LowerOptions::two_clean` is not stored in a lowering's image and lowering never reads it: an
+/// image made with it on or off serves a lowerer asked for either, and lowering on from it gives
+/// the program a fresh lowering with the asker's options gives.
+#[test]
+fn a_lowering_image_serves_runs_with_and_without_clean_reads() {
+    let file = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vhdl/pkg/pb.vhd"
+    ));
+    let lib = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../lib"));
+    let mut opts = Options::new(LangRev::Vhdl2008, lib);
+    let tmp = tempfile::tempdir().expect("tmp");
+    opts.libraries
+        .add_spec(&format!("work:{}", tmp.path().display()))
+        .unwrap();
+    let mut db = Db::new(opts);
+    db.analyze_file("work", &file, LangRev::Vhdl2008).unwrap();
+    db.load_body("ieee", "std_logic_1164").unwrap();
+    let pkg = db
+        .units
+        .iter()
+        .find(|(_, u)| matches!(u.hir, UnitHir::Package { .. }) && u.name.key.as_str() == "pb")
+        .map(|(id, _)| id)
+        .unwrap();
+    let get_v = db
+        .decls
+        .iter()
+        .find(|(_, d)| {
+            d.name.to_string().eq_ignore_ascii_case("get_v") && d.kind.subprogram().is_some()
+        })
+        .map(|(id, _)| id)
+        .unwrap();
+    let with = |clean: bool| LowerOptions {
+        two_clean: clean,
+        ..LowerOptions::default()
+    };
+    let fresh = |clean: bool| {
+        let mut l = Lowerer::new(&db, with(clean));
+        l.package(pkg).unwrap();
+        l.subprogram(get_v).unwrap();
+        l.fingerprint()
+    };
+    for made in [false, true] {
+        let mut l = Lowerer::new(&db, with(made));
+        l.package(pkg).unwrap();
+        let image = yavs_diag::Buffer::new(l.image().unwrap().expect("an image"));
+        for asked in [false, true] {
+            let mut l = Lowerer::from_image(&db, with(asked), &image)
+                .unwrap_or_else(|| panic!("made {made}, asked {asked}: not decoded"));
+            l.subprogram(get_v).unwrap();
+            assert_eq!(l.fingerprint(), fresh(asked), "made {made}, asked {asked}");
+        }
+    }
+}

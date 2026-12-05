@@ -1,0 +1,1 @@
+Warm runs read the stored lowered form of their packages again, and testbenches that share a library's lowered form use it also when they make no elaboration-time calls: a recent change had made such runs lower it again every time.

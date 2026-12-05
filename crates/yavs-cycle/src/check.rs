@@ -1724,6 +1724,20 @@ impl Cx<'_> {
         self.fold(x).is_some_and(|c| holds_meta(&c, which))
     }
 
+    /// As `lower::Lx::two_body` (A91): a call of a package subprogram below the top-level unit
+    /// in a two-state region runs its two-state body, which may give another value than the
+    /// four-state one elaboration evaluated.
+    fn two_body(&self, x: ExprId) -> bool {
+        let db = self.db;
+        crate::region::two_state()
+            && !crate::region::in_top_scope(self.e, self.p.scope)
+            && matches!(&db.exprs[x].kind, ExprKind::Call { callee, .. }
+                if crate::lower::in_package(db, db.decls[*callee].scope)
+                    && !crate::lower::native(db, *callee)
+                    && !crate::lower::signal_code(db, *callee)
+                    && !crate::lower::same_two(db, *callee))
+    }
+
     fn fold_raw(&mut self, x: ExprId) -> Option<ConstValue> {
         let (db, e) = (self.db, self.e);
         // As the lowering (`lower::fold_raw`): in a two-state region a call analysis folded on an
@@ -1752,6 +1766,7 @@ impl Cx<'_> {
         if self.frames.is_empty()
             && let Some(rc) = e.region_calls.get(&(self.p.scope, x))
             && rc.reports.is_empty()
+            && !self.two_body(x)
             && let Some(v @ (ConstValue::Int(_) | ConstValue::Enum(_))) = &rc.val
             && let ExprKind::Call { callee, args, .. } = &db.exprs[x].kind
             && let Some(sp) = db.decls[*callee].kind.subprogram()

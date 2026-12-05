@@ -3550,7 +3550,8 @@ impl<'a> Fx<'a, '_> {
 }
 
 /// Whether target `x` is (part of) a resolved signal: its own subtype, or that of a prefix, has a
-/// resolution (an element of `std_logic_vector` is a `std_ulogic` of a resolved array, #1199).
+/// resolution (an element of `std_logic_vector` is a `std_ulogic` of a resolved array, #1199),
+/// or (part of) a signal formal, whose actual may be one (A91).
 fn resolved_target(db: &yavs_sem::Db, mut x: ExprId) -> bool {
     loop {
         if db.is_resolved(db.exprs[x].subtype) {
@@ -3560,6 +3561,10 @@ fn resolved_target(db: &yavs_sem::Db, mut x: ExprId) -> bool {
             ExprKind::Index { prefix, .. }
             | ExprKind::Slice { prefix, .. }
             | ExprKind::Field { prefix, .. } => x = *prefix,
+            ExprKind::Obj(d) => {
+                return matches!(&db.decls[*d].kind, yavs_sem::decl::DeclKind::Object(o)
+                    if o.class == yavs_sem::decl::ObjClass::Signal && o.role == yavs_sem::decl::ObjRole::Param);
+            }
             _ => return false,
         }
     }

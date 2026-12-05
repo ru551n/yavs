@@ -548,7 +548,9 @@ impl<'a> Fx<'a, '_> {
             | ExprKind::Slice { .. }
             | ExprKind::Field { .. } => self.root_obj(id).is_none_or(|d| self.two_source(d)),
             ExprKind::Attr { .. } | ExprKind::Deref { .. } | ExprKind::PrivateVar { .. } => true,
-            ExprKind::Call { callee, .. } => !self.two_callee(*callee),
+            ExprKind::Call {
+                callee, method_of, ..
+            } => !self.two_callee(*callee, method_of.is_some()),
             _ => false,
         };
         if folded.is_some_and(clean01) {
@@ -990,7 +992,9 @@ impl<'a> Fx<'a, '_> {
         let Some(sp) = db.decls[callee].kind.subprogram() else {
             return Ok(());
         };
-        if matches!(sp.body, Body::Hir { .. }) && self.cx.two_subs.contains(&callee) {
+        if matches!(sp.body, Body::Hir { .. })
+            && (self.cx.two_subs.contains(&callee) || self.two_call(callee, sp, args))
+        {
             return Ok(());
         }
         for a in args {
@@ -1144,7 +1148,7 @@ impl<'a> Fx<'a, '_> {
 
     /// `--two-state`: a call of `callee` gives two-state values: a subprogram declared outside
     /// packages (lowered two-state with this design unit), or an implicit operation.
-    fn two_callee(&self, callee: DeclId) -> bool {
+    fn two_callee(&self, callee: DeclId, method: bool) -> bool {
         let db = self.db;
         match db.decls[callee].kind.subprogram() {
             // A native `ieee` operation keeps 0/1 on 0/1 operands, but a division (by zero: `X`s).
@@ -1156,7 +1160,16 @@ impl<'a> Fx<'a, '_> {
                     .and_then(yavs_ir::ieee::parse)
                     .is_none_or(|op| matches!(op, yavs_ir::ieee::Op::Div { .. }))
             }
-            Some(sp) if matches!(sp.body, Body::Hir { .. }) => self.cx.two_subs.contains(&callee),
+            // A package's function called from below the top-level unit runs its two-state body
+            // (A91; a function has no signal formal to check), a protected type's method its one
+            // body (`protected.rs`).
+            Some(sp) if matches!(sp.body, Body::Hir { .. }) => {
+                self.cx.two_subs.contains(&callee)
+                    || self.two
+                        && !method
+                        && !self.elab_time
+                        && crate::func::two_body(db, self.cx, callee)
+            }
             // ponytail: implicit and native operations keep 0/1 on 0/1 operands; numeric_std
             // division by zero (an error already) gives `X`s, map it if that matters.
             _ => true,
@@ -4577,10 +4590,16 @@ impl<'a> Fx<'a, '_> {
                 Ok(r)
             }
             Body::Hir { scope, .. } => {
-                let mut f = func_of(db, self.fb.program(), self.cx, callee, span)?;
+                let two = self.two_call(callee, sp, args);
+                let mut f = if two {
+                    crate::func::two_func_of(db, self.fb.program(), self.cx, callee, span)?
+                } else {
+                    func_of(db, self.fb.program(), self.cx, callee, span)?
+                };
                 let mut cells = self.cells(sp, args, span, Conv::Body)?;
                 self.named_return_cells(callee, *scope, res, span, &mut cells)?;
-                if self.sig_actuals_narrow(sp, args)
+                if !two
+                    && self.sig_actuals_narrow(sp, args)
                     && let Some(c) =
                         crate::func::checked_func_of(db, self.fb.program(), self.cx, callee, span)?
                 {
@@ -4630,6 +4649,17 @@ impl<'a> Fx<'a, '_> {
     /// The actual of a scalar `out` or `inout` signal formal of `sp` in `args` may not hold
     /// every value of the formal's subtype, or is such a formal of this checked body: the call
     /// takes the checked body (`func::checked_func_of`, #1181).
+    /// `--two-state` (A91): this call of package subprogram `callee` from two-state code below
+    /// the top-level unit runs its two-state body (`func::two_body`); a call that needs the
+    /// checked body keeps the four-state one.
+    pub(crate) fn two_call(&self, callee: DeclId, sp: &Subprogram, args: &[Arg]) -> bool {
+        // Not at elaboration (a constant's initial value, a generic actual): nine values there.
+        self.two
+            && !self.elab_time
+            && crate::func::two_body(self.db, self.cx, callee)
+            && !self.sig_actuals_narrow(sp, args)
+    }
+
     pub(crate) fn sig_actuals_narrow(&self, sp: &Subprogram, args: &[Arg]) -> bool {
         let db = self.db;
         args.iter().any(|a| {

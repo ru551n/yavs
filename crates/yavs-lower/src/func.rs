@@ -132,7 +132,125 @@ pub(crate) fn func_of(
     if cx.two_state && !in_package(db, decl.scope) {
         cx.two_subs.insert(d);
     }
-    cx.queue.push((d, depth, false));
+    cx.queue.push((d, depth, Variant::Plain));
+    Ok(f)
+}
+
+/// Which body of a subprogram is lowered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Variant {
+    Plain,
+    /// `checked_func_of`.
+    Checked,
+    /// `two_func_of`.
+    Two,
+}
+
+impl Variant {
+    /// The functions of this body, by subprogram.
+    pub(crate) fn funcs(self, cx: &Cx) -> &rustc_hash::FxHashMap<DeclId, FuncId> {
+        match self {
+            Variant::Plain => &cx.funcs,
+            Variant::Checked => &cx.checked_funcs,
+            Variant::Two => &cx.two_funcs,
+        }
+    }
+}
+
+/// Whether the body of subprogram `d` declares subprograms, packages or protected types: a
+/// second body of it would hand their frames the first body's.
+fn nests(db: &Db, d: DeclId) -> bool {
+    let Some(Body::Hir { scope, .. }) = db.decls[d].kind.subprogram().map(|s| &s.body) else {
+        return true;
+    };
+    db.scopes[*scope]
+        .order
+        .iter()
+        .any(|&x| match &db.decls[x].kind {
+            DeclKind::Subprogram(_)
+            | DeclKind::GenericSubprogram(_)
+            | DeclKind::Package { .. }
+            | DeclKind::PackageInst(_) => true,
+            DeclKind::Type(t) => matches!(
+                db.types[*t].kind,
+                yavs_sem::types::TypeKind::Protected { .. }
+            ),
+            _ => false,
+        })
+}
+
+/// Whether subprogram `d` works on signals: a signal formal, a signal it reads, or a `wait` in
+/// it or in a procedure it calls. Such package code keeps its four-state body (A91): an event
+/// handshake of a verification library compares a released line with `"ZZ"`, which a two-state
+/// read would make `"00"`.
+pub(crate) fn signal_code(db: &Db, d: DeclId) -> bool {
+    let Some(sp) = db.decls[d].kind.subprogram() else {
+        return false;
+    };
+    let Body::Hir { stmts, .. } = &sp.body else {
+        return false;
+    };
+    if sp.params.iter().any(|p| p.class == ObjClass::Signal) || db.procedure_waits(d).is_some() {
+        return true;
+    }
+    let signal = |e: ExprId| {
+        let mut found = false;
+        db.walk_expr(e, &mut |x| {
+            if let hir::ExprKind::Obj(o) = db.exprs[x].kind {
+                found |= matches!(&db.decls[o].kind, DeclKind::Object(ob) if ob.class == ObjClass::Signal);
+            }
+        });
+        found
+    };
+    let mut todo = stmts.to_vec();
+    while let Some(s) = todo.pop() {
+        let mut found = false;
+        db.stmt_exprs(s, &mut |e, _| found |= signal(e));
+        if found {
+            return true;
+        }
+        todo.extend(db.stmt_children(s));
+    }
+    false
+}
+
+/// `--two-state` (A91): whether a call of `d` from two-state code below the top-level unit
+/// takes its two-state body: a package's subprogram with a VHDL body that nests nothing and
+/// does not work on signals (`signal_code`).
+// ponytail: a body that nests subprograms keeps four-state; nested two-state bodies would cover it.
+pub(crate) fn two_body(db: &Db, cx: &Cx, d: DeclId) -> bool {
+    cx.two_pkg
+        && in_package(db, db.decls[d].scope)
+        && matches!(
+            db.decls[d].kind.subprogram().map(|s| &s.body),
+            Some(Body::Hir { .. })
+        )
+        && !nests(db, d)
+        && !signal_code(db, d)
+}
+
+/// The two-state body of package subprogram `d` (A91, `two_body`): lowered after its plain
+/// body, whose coverage items it counts into, as a checked body does.
+pub(crate) fn two_func_of(
+    db: &Db,
+    pb: &mut ProgramBuilder,
+    cx: &mut Cx,
+    d: DeclId,
+    span: Span,
+) -> R<FuncId> {
+    if let Some(&f) = cx.two_funcs.get(&d) {
+        return Ok(f);
+    }
+    func_of(db, pb, cx, d, span)?;
+    let parent = parent_of(db, cx, d, span)?;
+    let depth = parent.map_or(0, |p| p.1 + 1);
+    let f = pb.declare(
+        &db.decls[d].name.to_string(),
+        crate::func_kind(db, d),
+        parent.map(|p| p.0),
+    );
+    cx.two_funcs.insert(d, f);
+    cx.queue.insert(0, (d, depth, Variant::Two));
     Ok(f)
 }
 
@@ -187,24 +305,13 @@ pub(crate) fn checked_func_of(
         return Ok(Some(f));
     }
     func_of(db, pb, cx, d, span)?;
-    let Some(Body::Hir { scope, .. }) = db.decls[d].kind.subprogram().map(|s| &s.body) else {
+    if !matches!(
+        db.decls[d].kind.subprogram().map(|s| &s.body),
+        Some(Body::Hir { .. })
+    ) {
         return Err(cx.ice(span, "checked body of a subprogram without a VHDL body"));
-    };
-    let nests = db.scopes[*scope]
-        .order
-        .iter()
-        .any(|&x| match &db.decls[x].kind {
-            DeclKind::Subprogram(_)
-            | DeclKind::GenericSubprogram(_)
-            | DeclKind::Package { .. }
-            | DeclKind::PackageInst(_) => true,
-            DeclKind::Type(t) => matches!(
-                db.types[*t].kind,
-                yavs_sem::types::TypeKind::Protected { .. }
-            ),
-            _ => false,
-        });
-    if nests {
+    }
+    if nests(db, d) {
         return Ok(None);
     }
     let parent = parent_of(db, cx, d, span)?;
@@ -216,7 +323,7 @@ pub(crate) fn checked_func_of(
     );
     cx.checked_funcs.insert(d, f);
     // Lowered last, after the plain body (`Cx::cov_replay`).
-    cx.queue.insert(0, (d, depth, true));
+    cx.queue.insert(0, (d, depth, Variant::Checked));
     Ok(Some(f))
 }
 
@@ -352,6 +459,8 @@ pub(crate) struct Fx<'a, 'b> {
     /// `--two-state`: this function is two-state (`Func::two_state`): `Cx::two_state` for a
     /// process and a subprogram declared outside packages.
     pub two: bool,
+    /// An elaboration-time function (`thunk`): calls run the four-state bodies (A91).
+    pub elab_time: bool,
     /// `--two-state`: a variable of a subprogram of two-state code is being laid out: its `'U'`
     /// elements start at `'0'`.
     pub unset_zero: bool,
@@ -458,6 +567,7 @@ impl<'a, 'b> Fx<'a, 'b> {
             prot_defaults: true,
             unset: None,
             two,
+            elab_time: kind == FuncKind::Thunk,
             unset_zero: false,
             two_dash: Default::default(),
             two_splat: Default::default(),
@@ -1510,24 +1620,25 @@ impl<'a, 'b> Fx<'a, 'b> {
     }
 }
 
-/// Lower subprogram `d` (declared by `func_of`), or its checked body (`checked_func_of`).
+/// Lower subprogram `d` (declared by `func_of`), or its checked body (`checked_func_of`) or
+/// two-state body (`two_func_of`).
 pub(crate) fn subprogram(
     db: &Db,
     pb: &mut ProgramBuilder,
     cx: &mut Cx,
     d: DeclId,
     depth: u8,
-    checked: bool,
+    var: Variant,
 ) -> R<()> {
-    // The checked body counts into the plain body's coverage items, in the order it made them.
+    // A second body counts into the plain body's coverage items, in the order it made them.
     cx.cov_record = None;
     cx.cov_replay = None;
     if cx.opts.any_coverage() {
-        if !checked {
+        if var == Variant::Plain {
             cx.cov_record = Some(Default::default());
         } else {
             let Some((items, trees)) = cx.cov_made.get(&d) else {
-                return Err(cx.ice(db.decls[d].span, "checked body before its plain body"));
+                return Err(cx.ice(db.decls[d].span, "a second body before its plain body"));
             };
             cx.cov_replay = Some((
                 items.iter().copied().collect(),
@@ -1535,7 +1646,7 @@ pub(crate) fn subprogram(
             ));
         }
     }
-    let r = subprogram_body(db, pb, cx, d, depth, checked);
+    let r = subprogram_body(db, pb, cx, d, depth, var);
     if let Some(made) = cx.cov_record.take() {
         cx.cov_made.insert(d, made);
     }
@@ -1545,7 +1656,7 @@ pub(crate) fn subprogram(
     {
         return Err(cx.ice(
             db.decls[d].span,
-            "checked body with fewer coverage items than its own",
+            "a second body with fewer coverage items than its own",
         ));
     }
     r
@@ -1557,7 +1668,7 @@ fn subprogram_body(
     cx: &mut Cx,
     d: DeclId,
     depth: u8,
-    checked: bool,
+    var: Variant,
 ) -> R<()> {
     let decl = &db.decls[d];
     let Some(sp) = decl.kind.subprogram() else {
@@ -1566,12 +1677,8 @@ fn subprogram_body(
     let Body::Hir { scope, stmts } = &sp.body else {
         return Err(cx.ice(decl.span, "subprogram without a body"));
     };
-    let funcs = if checked {
-        &cx.checked_funcs
-    } else {
-        &cx.funcs
-    };
-    let Some(&f) = funcs.get(&d) else {
+    let checked = var == Variant::Checked;
+    let Some(&f) = var.funcs(cx).get(&d) else {
         return Err(cx.ice(decl.span, "subprogram was not declared"));
     };
     cx.scope_func.insert(*scope, (f, depth));
@@ -1588,9 +1695,9 @@ fn subprogram_body(
         s = db.scopes[sc].parent;
     }
     let mut fx = Fx::new(db, cx, pb.define(f), depth, kind, decl.name.to_string());
-    // Two-state as `func_of` declared it (a package's subprograms are four-state: the top-level
-    // unit calls them too).
-    fx.two = fx.cx.two_subs.contains(&d);
+    // Two-state as `func_of` declared it, or the two-state body of a package's subprogram (A91;
+    // its plain body is four-state: the top-level unit calls it).
+    fx.two = var == Variant::Two || fx.cx.two_subs.contains(&d);
     if let Some((d, b)) = drivers {
         fx.drivers = d;
         fx.driver_base = b;
@@ -1947,8 +2054,8 @@ pub(crate) fn architecture(
     estmts.extend(stmts.iter().copied());
     ok &= region(db, pb, cx, &mut ir, &estmts, None).is_ok();
     // Subprograms declared in the architecture use its instance data too ('path_name).
-    while let Some((d, depth, checked)) = cx.queue.pop() {
-        ok &= subprogram(db, pb, cx, d, depth, checked).is_ok();
+    while let Some((d, depth, var)) = cx.queue.pop() {
+        ok &= subprogram(db, pb, cx, d, depth, var).is_ok();
     }
     ir.inst_size = cx.inst_size;
     ir.names = std::mem::take(&mut cx.names);
@@ -2203,6 +2310,7 @@ pub(crate) fn thunk(
         FuncKind::Function,
         name.to_string(),
     );
+    fx.elab_time = true;
     fx.stmt_start(StmtKind::Decl, span);
     let v = f(&mut fx);
     if let Ok(v) = v {

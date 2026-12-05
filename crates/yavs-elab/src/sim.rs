@@ -818,6 +818,8 @@ impl Elaborated {
             l.drop_asserts(opts.no_asserts && a != self.top.arch);
             // `--two-state`: its variant of an architecture, for what is in its scope.
             l.two_state(two);
+            // A91: package code runs two-state for the two-state code below the top-level unit.
+            l.two_pkg(two && a != self.top.arch);
             l.two_clean(if two {
                 clean.get(&a).cloned().unwrap_or_default()
             } else {
@@ -829,6 +831,7 @@ impl Elaborated {
         }
         l.drop_asserts(false);
         l.two_state(false);
+        l.two_pkg(false);
         l.two_clean(Default::default());
         let var_slots = l.var_slots()?;
         let mut resolvers = Vec::new();

@@ -60,10 +60,18 @@ scopes. The design under test found is kept in the work library with the compile
 later run of the same design, generics and options reads it instead of looking again, and an analysed change looks again. With ``--cycle`` the region is two-state when the cycle scope lies inside the two-state scope; a cycle scope
 partly inside it is an error (E2123).
 
-* A value it reads from outside (a signal, a port, a generic, a constant of a package or an architecture, the result of
-  a package's subprogram, an ``out`` argument a package procedure such as ``read`` gives back) counts ``'1'`` and
-  ``'H'`` as ``'1'`` and every other value as ``'0'``. A port the testbench drives with ``'X'`` reads as ``'0'``. The
-  subprograms of packages themselves keep the nine values: their callers map what they give back.
+* A value it reads from outside (a signal, a port, a generic, a constant of a package or an architecture, an ``out``
+  argument a built-in procedure such as ``read`` gives back) counts ``'1'`` and ``'H'`` as ``'1'`` and
+  every other value as ``'0'``. A port the testbench drives with ``'X'`` reads as ``'0'``.
+* A subprogram of a package called from the scope is two-state too, with the rules here, also one of the ``ieee`` and
+  ``std`` libraries or of a test framework (most ``ieee`` operators run natively and give ``0`` and ``1`` for ``0`` and
+  ``1`` anyway). The same subprogram called from a process of the top-level unit, the testbench, keeps the nine values,
+  also when ``--two-state=TOP`` puts the testbench in the scope; so does one that works on signals (it has a signal
+  parameter, reads a signal or waits, as the event and message procedures of a verification library do, whose
+  handshakes compare a released line with ``'Z'``), one whose body declares a subprogram, a package or a protected
+  type, a method of a protected type, and a procedure call that passes a signal of a narrower subtype to a scalar
+  ``out`` signal formal. A constant whose value a package function gives is computed once, at elaboration, with the nine
+  values.
 * A metavalue literal it assigns (``'U'``, ``'X'``, ``'Z'``, ``'W'``, ``'-'``) takes the ``--init-x`` value, ``'0'``
   without the option. ``'L'`` is ``'0'`` and ``'H'`` is ``'1'``. So does the literal of a constant, a record or an
   array of records too, wherever a part of it is read.

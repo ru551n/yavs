@@ -1417,6 +1417,7 @@ pub(crate) fn lower(db: &Db, e: &Elaborated, pi: usize) -> R<Body> {
         dropped: 0,
         drops: Vec::new(),
         top: crate::region::in_top_unit(e, pi),
+        top_unit: crate::region::in_top_scope(e, p.scope),
         eval: crate::region::asserts_kept(e, p.scope),
         fresh: None,
         at_edge: false,
@@ -1538,6 +1539,9 @@ struct Lx<'a> {
     drops: Vec<(Span, u8, bool)>,
     /// A process of the top-level unit under the top-level rules (A19, whole-design scope).
     top: bool,
+    /// A process of the top-level unit, whose calls run the four-state bodies of package
+    /// subprograms in the normal mode (A91).
+    top_unit: bool,
     /// Its asserts and reports are evaluated (A52): at the clock edge of a clocked process
     /// (`at_edge`), after the settle in a combinational one (`fresh`). Off for a process below
     /// the top-level unit under `--no-asserts` (A54): its own statements are dropped.
@@ -4135,17 +4139,11 @@ impl Lx<'_> {
         crate::region::two_state()
     }
 
-    /// The bits of a metavalue literal here: `--init-x`'s, but `0` inside an inlined subprogram
-    /// of a package, or in the value of a call of one elaboration made, whose body the normal
-    /// mode runs four-state and maps its results (A71).
+    /// The bits of a metavalue literal here: `--init-x`'s (an inlined package subprogram's too,
+    /// whose two-state body the normal mode runs, A91), but `0` in the value of a call of a
+    /// package subprogram elaboration made, which the normal mode maps (A71).
     fn lit_fill(&self) -> yavs_logic::start::Fill {
-        let db = self.db;
-        if self.lit_zero
-            || self
-                .frames
-                .iter()
-                .any(|f| in_package(db, db.decls[f.callee].scope))
-        {
+        if self.lit_zero {
             yavs_logic::start::Fill::Zero
         } else {
             crate::region::meta_fill()
@@ -4742,6 +4740,7 @@ impl Lx<'_> {
         if self.frames.is_empty()
             && let Some(rc) = self.e.region_calls.get(&(self.p.scope, x))
             && let ExprKind::Call { callee, args, .. } = &db.exprs[x].kind
+            && !self.two_body(*callee, rc.val.as_ref(), db.exprs[x].subtype)
         {
             let fits = (rc.val.as_ref()).and_then(|v| self.call_fits(*callee, args, v));
             if rc.reports.is_empty() {
@@ -4869,6 +4868,10 @@ impl Lx<'_> {
                     &mut self.shared_check.borrow_mut(),
                     x,
                 )?;
+                // Evaluated with nine values: not the value of a two-state body (A91).
+                if self.two_body(*callee, Some(&v), db.exprs[x].subtype) {
+                    return None;
+                }
                 // The checks of the call stay: a value or an argument outside its subtype is
                 // left to the inlined call, which stops the run as the normal mode does.
                 self.call_fits(*callee, args, &v)
@@ -7777,6 +7780,20 @@ impl Lx<'_> {
         self.inline(callee, &call.args).map(|_| ())
     }
 
+    /// `--two-state` (A91): whether a call of package subprogram `callee` below the top-level
+    /// unit runs as the normal mode's two-state body does, so the value `val` elaboration got
+    /// from the four-state body is not its value: a body that may tell them apart
+    /// (`same_two`), or a logic value (of subtype `st`) with a metavalue.
+    fn two_body(&self, callee: DeclId, val: Option<&ConstValue>, st: SubtypeId) -> bool {
+        let db = self.db;
+        self.meta_joins()
+            && !self.top_unit
+            && in_package(db, db.decls[callee].scope)
+            && !native(db, callee)
+            && !signal_code(db, callee)
+            && (!same_two(db, callee) || logic_st(db, st) && val.is_some_and(|v| !clean01(v)))
+    }
+
     /// The body of `callee` for the call with `args`, inlined: a function's result.
     fn inline(&mut self, callee: DeclId, args: &[yavs_sem::hir::Arg]) -> R<Option<Val>> {
         use yavs_sem::decl::SubprogramKind;
@@ -7789,6 +7806,21 @@ impl Lx<'_> {
         let yavs_sem::decl::Body::Hir { scope, stmts } = &sp.body else {
             return Err(not_yet());
         };
+        // A91: a package's subprogram is two-state below the top-level unit; the top-level
+        // unit's calls run its four-state body, and so does a body that nests subprograms (the
+        // normal mode keeps it four-state), and so does one that works on signals: a region can
+        // run one only when both agree.
+        if self.meta_joins()
+            && in_package(db, decl.scope)
+            && !native(db, callee)
+            && (self.top_unit || nests(db, &sp.body) || signal_code(db, callee))
+            && !same_two(db, callee)
+        {
+            return Err(format!(
+                "a call of `{}`, whose package code stays four-state there",
+                decl.name
+            ));
+        }
         if sp.generics.is_some() {
             return Err(not_yet());
         }
@@ -7965,6 +7997,17 @@ impl Lx<'_> {
                     && (self.sig_formal_of(x).is_some_and(|f| f.act.is_some())
                         || !object_within(db, p.subtype, db.exprs[x].subtype))
             });
+        // A91: the normal mode keeps such a call of a package's subprogram on its four-state body.
+        if checked
+            && self.meta_joins()
+            && in_package(db, db.decls[callee].scope)
+            && !same_two(db, callee)
+        {
+            return Err(format!(
+                "a call of `{}` with a checked signal actual, whose package code stays four-state",
+                name
+            ));
+        }
         let mut binds = HashMap::new();
         let mut backs = Vec::new();
         for (i, (p, &x)) in sp.params.iter().zip(&xs).enumerate() {
@@ -8981,8 +9024,116 @@ fn trial_value(key: u64, t: u64) -> i64 {
     ((z ^ (z >> 31)) % 4096) as i64 + 1
 }
 
+/// Whether package subprogram `callee` computes the same four-state and two-state on `0`/`1`
+/// values (A91): no `std_ulogic` literal but `'0'`/`'1'` in its body or declarations, nor in a
+/// subprogram with a VHDL body it calls.
+// ponytail: an uninitialised local read before written (`'U'`) is not looked for.
+pub(crate) fn same_two(db: &Db, callee: DeclId) -> bool {
+    use yavs_sem::decl::{Body, DeclKind};
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![callee];
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f) || native(db, f) {
+            continue;
+        }
+        let Some(Body::Hir { scope, stmts }) = db.decls[f].kind.subprogram().map(|s| &s.body)
+        else {
+            continue;
+        };
+        let mut ok = true;
+        let mut look = |e: ExprId| {
+            db.walk_expr(e, &mut |x| {
+                let c = db.exprs[x].value.or(match db.exprs[x].kind {
+                    ExprKind::Const(c) => Some(c),
+                    _ => None,
+                });
+                if let Some(c) = c
+                    && logic_st(db, db.exprs[x].subtype)
+                {
+                    ok &= clean01(&db.consts[c]);
+                }
+                if let ExprKind::Call { callee, .. } = &db.exprs[x].kind {
+                    todo.push(*callee);
+                }
+            })
+        };
+        for &d in db.scopes[*scope].order.iter() {
+            if let DeclKind::Object(o) = &db.decls[d].kind
+                && let Some(e) = o.default
+            {
+                look(e);
+            }
+        }
+        let mut all = Vec::new();
+        deep(db, stmts, &mut all);
+        for s in all {
+            db.stmt_exprs(s, &mut |e, _| look(e));
+        }
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// As the normal mode's `signal_code` (A91): subprogram `d` has a signal formal, reads a signal
+/// or waits (here or in a procedure it calls), so the normal mode runs its four-state body.
+pub(crate) fn signal_code(db: &Db, d: DeclId) -> bool {
+    use yavs_sem::decl::{Body, DeclKind, ObjClass};
+    let Some(sp) = db.decls[d].kind.subprogram() else {
+        return false;
+    };
+    let Body::Hir { stmts, .. } = &sp.body else {
+        return false;
+    };
+    if sp.params.iter().any(|p| p.class == ObjClass::Signal) || db.procedure_waits(d).is_some() {
+        return true;
+    }
+    let mut found = false;
+    let mut all = Vec::new();
+    deep(db, stmts, &mut all);
+    for s in all {
+        db.stmt_exprs(s, &mut |e, _| {
+            db.walk_expr(e, &mut |x| {
+                if let ExprKind::Obj(o) = db.exprs[x].kind {
+                    found |= matches!(&db.decls[o].kind,
+                        DeclKind::Object(ob) if ob.class == ObjClass::Signal);
+                }
+            })
+        });
+    }
+    found
+}
+
+/// Whether subtype `st` is `std_ulogic` or an array of it.
+fn logic_st(db: &Db, st: SubtypeId) -> bool {
+    let b = db.base(st);
+    db.is_std_ulogic(b)
+        || matches!(&db.types[b].kind, TypeKind::Array { elem, .. }
+            if db.is_std_ulogic(db.base(*elem)))
+}
+
+/// Whether a call of `callee` runs an `ieee` native in the normal mode, not a VHDL body.
+pub(crate) fn native(db: &Db, callee: DeclId) -> bool {
+    (db.decls[callee].kind.subprogram())
+        .is_some_and(|sp| yavs_ir::ieee::native_symbol(sp.mangled.as_str()).is_some())
+}
+
+/// Whether a `std_ulogic` constant holds only `'0'` and `'1'`.
+fn clean01(c: &ConstValue) -> bool {
+    match c {
+        ConstValue::Enum(p) => matches!(p, 2 | 3),
+        ConstValue::Array(a) => match &a.elems {
+            Elems::Bytes(b) => b.iter().all(|&x| matches!(x, 2 | 3)),
+            Elems::Runs(r) => r.iter().all(|(_, v)| clean01(v)),
+        },
+        ConstValue::Record(f) => f.iter().all(clean01),
+        _ => true,
+    }
+}
+
 /// Whether scope `s` is in a package or package body.
-fn in_package(db: &Db, mut s: yavs_sem::ScopeId) -> bool {
+pub(crate) fn in_package(db: &Db, mut s: yavs_sem::ScopeId) -> bool {
     loop {
         let sc = &db.scopes[s];
         if matches!(

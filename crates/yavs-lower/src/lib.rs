@@ -468,6 +468,11 @@ pub(crate) struct Cx {
     /// `two_state` and not a package's), which their callers need not map.
     #[serde(skip)]
     pub two_subs: std::collections::HashSet<DeclId>,
+    /// `--two-state`: the architecture being lowered is below the top-level unit, so its
+    /// two-state code calls the two-state bodies of package subprograms ([`Lowerer::two_pkg`],
+    /// A91); the top-level unit's calls keep the four-state ones.
+    #[serde(skip)]
+    pub two_pkg: bool,
     /// `--init-x`: the literals it gives a value (`yavs_elab`'s `x_sites`), set for a design.
     #[serde(skip)]
     pub x_sites: std::collections::HashSet<ExprId>,
@@ -479,6 +484,9 @@ pub(crate) struct Cx {
     /// (`func::checked_func_of`, #1181): a call whose actual may not hold every value of the
     /// formal's subtype passes the actual's bounds, and each drive through the formal checks them.
     pub checked_funcs: HashMap<DeclId, FuncId>,
+    /// `--two-state`: the two-state body of a package subprogram (`func::two_func_of`, A91),
+    /// called by two-state code below the top-level unit; other callers keep the plain body.
+    pub two_funcs: HashMap<DeclId, FuncId>,
     /// The coverage items and condition trees the plain body of a subprogram made, in order:
     /// its checked body counts into the same ones (`Cx::cov_replay`).
     pub cov_made: HashMap<DeclId, (Vec<CovItem>, Vec<u32>)>,
@@ -491,9 +499,8 @@ pub(crate) struct Cx {
     /// While a plain body is lowered with coverage on: the items and trees it makes.
     #[serde(skip)]
     pub cov_record: Option<(Vec<CovItem>, Vec<u32>)>,
-    /// Subprograms declared but not lowered yet, with their nesting depth and whether it is
-    /// the checked body.
-    pub queue: Vec<(DeclId, u8, bool)>,
+    /// Subprograms declared but not lowered yet, with their nesting depth and which body.
+    pub queue: Vec<(DeclId, u8, func::Variant)>,
     /// Function and depth of each subprogram or process region.
     pub scope_func: HashMap<ScopeId, (FuncId, u8)>,
     /// Driver LSPs and slot bases of each process region: subprograms declared in a process
@@ -923,6 +930,8 @@ impl<'a> Lowerer<'a> {
                 foreigns: HashMap::default(),
                 funcs: HashMap::default(),
                 checked_funcs: HashMap::default(),
+                two_funcs: HashMap::default(),
+                two_pkg: false,
                 cov_made: HashMap::default(),
                 cov_replay: None,
                 cov_record: None,
@@ -1053,6 +1062,12 @@ impl<'a> Lowerer<'a> {
         self.cx.two_state = on;
     }
 
+    /// `--two-state` (A91): whether the two-state code of the architectures lowered from here
+    /// on calls the two-state bodies of package subprograms: below the top-level unit, not in it.
+    pub fn two_pkg(&mut self, on: bool) {
+        self.cx.two_pkg = on;
+    }
+
     /// `--two-state`: the signals of the architecture lowered next that hold only `0` and `1`
     /// (elaboration's proof): their reads need no map.
     pub fn two_clean(&mut self, clean: std::collections::HashSet<DeclId>) {
@@ -1080,6 +1095,7 @@ impl<'a> Lowerer<'a> {
         };
         self.cx.funcs.retain(|d, _| !inside(d));
         self.cx.checked_funcs.retain(|d, _| !inside(d));
+        self.cx.two_funcs.retain(|d, _| !inside(d));
         self.cx.two_subs.retain(|d| !inside(d));
     }
 
@@ -1121,6 +1137,7 @@ impl<'a> Lowerer<'a> {
             .funcs
             .iter()
             .chain(&self.cx.checked_funcs)
+            .chain(&self.cx.two_funcs)
             .filter(|(_, f)| tainted.contains(f))
             .map(|(d, _)| *d)
             .collect();
@@ -1388,19 +1405,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn drain(&mut self) {
-        while let Some((d, depth, checked)) = self.cx.queue.pop() {
+        while let Some((d, depth, var)) = self.cx.queue.pop() {
             if self.cx.stop_at_error && !self.cx.diags.is_empty() {
                 self.cx.queue.clear();
                 break;
             }
             LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Errors are collected in `cx.diags`.
-            if func::subprogram(self.db, &mut self.pb, &mut self.cx, d, depth, checked).is_err()
-                && let Some(&f) = if checked {
-                    self.cx.checked_funcs.get(&d)
-                } else {
-                    self.cx.funcs.get(&d)
-                }
+            if func::subprogram(self.db, &mut self.pb, &mut self.cx, d, depth, var).is_err()
+                && let Some(&f) = var.funcs(&self.cx).get(&d)
             {
                 self.cx.context_funcs.push(f);
             }
@@ -1611,6 +1624,7 @@ fn forget_free_objects(pb: &mut yavs_ir::ProgramBuilder, cx: &mut Cx) {
     tainted.extend(seeds);
     cx.funcs.retain(|_, f| !tainted.contains(f));
     cx.checked_funcs.retain(|_, f| !tainted.contains(f));
+    cx.two_funcs.retain(|_, f| !tainted.contains(f));
     for o in std::mem::take(&mut cx.free_objs) {
         cx.objs.remove(&o.decl);
     }

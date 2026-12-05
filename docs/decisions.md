@@ -18177,10 +18177,27 @@ neighbouring blocks had different address values and Cranelift's alias analysis 
   literal or folded constant driven onto a resolved signal stays `'Z'` (`Fx::two_keep_z`, `yavs.two.lit` mode bit
   2), so tri-state buses and the event signals of verification components below the top work; reads still map to
   `0`/`1`. `'H'` and `'L'` stay strong `1` and `0` when driven (A65), so pull-ups and open-drain lines below the top
-  break. Package subprograms stay four-state and their callers map what they give back; cycle mode's region gives
-  the metavalue literals of inlined package subprograms, and the values of package calls elaboration made, `0`
-  (`Lx::lit_fill`), so both modes agree. Rationale: a package procedure of a verification library drove its idle
-  `"ZZ"` as `"00"` and hung the test.
+  break. (Package subprograms stayed four-state under A71; A91 below replaced that.) Rationale: a package procedure
+  of a verification library drove its idle `"ZZ"` as `"00"` and hung the test.
+- **Package code is two-state below the top-level unit** (user decision A91, 2026-12-04, supersedes the package
+  part of A71): a call of a package subprogram from two-state code below the top-level unit runs a two-state body
+  of it (`func::two_func_of`, `Cx::two_funcs`, lowered after the plain body and counting into its coverage items):
+  `'L'`/`'H'` literals are `0`/`1`, an assigned metavalue takes `--init-x`, a compared one keeps its meaning, its
+  variables start at `0`. `ieee`, `std` and test-framework bodies included; `ieee` natives stay natives. The
+  top-level unit's processes (the testbench, also under `--two-state=TOP`) call the plain four-state body, and so
+  does a call that needs the checked body (#1181), a call of a body that declares subprograms, packages or
+  protected types (ponytail: nested two-state bodies would cover it), a protected method (its one body; its result
+  is mapped), and a call of a subprogram that works on signals (`func::signal_code`: a signal formal, a signal read,
+  or a wait in it or in a procedure it calls; user, 2026-12-05: a verification library's event handshake compared a
+  released line with `"ZZ"`, which a two-state read made `"00"`, and a testbench hung). A `'Z'` driven through a
+  signal formal of two-state code stays `'Z'` (`resolved_target`). The region does the same: an inlined
+  package subprogram's metavalue literals take `--init-x` (`Lx::lit_fill`); a call elaboration evaluated (four-state)
+  is not used as the value when the body may tell the two apart or the value holds a metavalue (`Lx::two_body`,
+  `same_two`: a logic literal other than `0`/`1` in it or in what it calls); a process that would inline such a body
+  where the normal mode runs the four-state one (from the top-level unit, a nesting body, one that works on signals,
+  a checked call) stays out. Rationale: the two modes
+  disagreed on `x = 'H'` in package code (#1215 found it); one rule for all code below the top. A constant whose
+  initializer calls a package function is still computed at elaboration with nine values.
 - **A two-state value never equals a metavalue** (user decision A74, 2026-11-23, amends A62 (1)): under `--two-state` a
   metavalue literal used as an operand of `=`, `/=`, a `case` choice, `?=`, `?/=` or `std_match` keeps its meaning:
   `x = 'U'` is false, `x /= 'U'` true, `x ?= 'U'` is `'0'`, `x ?/= 'U'` is `'1'`, and `'-'` keeps its don't-care

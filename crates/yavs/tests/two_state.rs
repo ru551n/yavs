@@ -95,8 +95,9 @@ fn hexv(w: u32, hi: u8, mid: u8, lo: u8) -> String {
 
 /// The note of width `w` under `--two-state` with `--init-x` bits `x` (`b'0'` or `b'1'`).
 fn want(w: u32, x: u8) -> String {
-    // `a = 'X'` and the case choices `'X'`, `"0X"` never match a two-state value (A74).
-    let flags = if x == b'0' { "00100100" } else { "10100100" };
+    // `a = 'X'` and the case choices `'X'`, `"0X"` never match a two-state value (A74); the
+    // package's `fx` and `getx` give their literals' `--init-x` bits (A91).
+    let flags = if x == b'0' { "00100100" } else { "10100111" };
     let cs = "100";
     format!(
         "W={w} q={} nq={} z={} lit={} flags={flags} rout=01100 cnt=0001 more=0011 cs={cs} zz={} d={}",
@@ -442,11 +443,25 @@ fn signals_four_state_code_drives_are_read_with_a_map() {
     let dir = tempdir("twostate-cleanres");
     analyze(&dir, "cleanres.vhd");
     // The scope found leaves the processes that assign a `'Z'` out (A78), a named one does not.
+    // The metavalues the package's procedures with variable formals write take the `--init-x`
+    // bits for the processes of the scope that call them (A91); those with signal formals stay
+    // four-state.
+    let base = |rec: &str, var: &str| {
+        format!(
+            "ok=808 unsigned=808 two=1204 z=808 agg=412 const=1204 forced=808 pkg=808 \
+             upkg=808 port=214 pin=808 io=808 cc=808 rec={rec} var={var} alias=808 \
+             inout=1006 subio=709 mix=1303"
+        )
+    };
     for (t, scope) in tiers()
         .into_iter()
         .flat_map(|t| [(t.clone(), "--two-state"), (t, "--two-state=cleanres.dut")])
     {
         for x in [None, Some("--init-x=1")] {
+            let want = match (x, scope) {
+                (Some(_), "--two-state=cleanres.dut") => base("16", "1616"),
+                _ => base("808", "2408"),
+            };
             for cycle in [None, Some("--cycle")] {
                 let mut args = vec!["run", "--work=work:lib", scope];
                 args.extend(&t);
@@ -456,12 +471,7 @@ fn signals_four_state_code_drives_are_read_with_a_map() {
                 let o = yavs(&dir, &args);
                 let out = String::from_utf8_lossy(&o.stdout);
                 assert!(
-                    o.status.success()
-                        && out.contains(
-                            "ok=808 unsigned=808 two=1204 z=808 agg=412 const=1204 forced=808 \
-                             pkg=808 upkg=808 port=214 pin=808 io=808 cc=808 rec=808 var=2408 \
-                             alias=808 inout=1006 subio=709 mix=1303"
-                        ),
+                    o.status.success() && out.contains(&want),
                     "{args:?}: {out}{}",
                     String::from_utf8_lossy(&o.stderr)
                 );
@@ -863,4 +873,65 @@ fn folded_comparisons_with_l_and_h_take_two_state_values() {
             }
         }
     }
+}
+
+/// A91: a package subprogram called below the top-level unit is two-state: its `'L'`/`'H'`
+/// literals are `0`/`1` (a compare, a local variable, a `case` choice, a call on a constant), an
+/// assigned `'X'` takes `--init-x` (`o(4)`), a compared one keeps its meaning (`o(3)`), and a
+/// procedure's `'Z'` driven through a signal formal stays `'Z'` (`z`: a vector and a scalar
+/// formal of package procedures, which work on signals and stay four-state, and one of the
+/// architecture's; and an event test of a package comparing a released line with `"ZZ"`, which
+/// stays four-state too and is false, as a compare of a signal formal with `'H'` is, whose process
+/// stays out of the region (`n`)); a protected method runs its one body, whose `'H'` two-state
+/// code reads as 1 (`m`). The testbench's own calls stay four-state (`tb`), also with the testbench in the
+/// scope, and so does a function that declares a function (`n`), whose process stays out of the
+/// region, and a call from logic of the top-level unit (`h`), which stays out with `--cycle=TOP`.
+/// Both modes, every tier, with the region holding the rest.
+#[test]
+fn package_code_below_the_top_is_two_state() {
+    let dir = tempdir("twostate-pkcmp");
+    analyze(&dir, "pkcmp.vhd");
+    let run = |flags: &[&str]| {
+        let mut args = vec!["run", "--work=work:lib"];
+        args.extend(flags);
+        args.push("pkcmp");
+        let o = yavs(&dir, &args);
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{args:?}: {out}{err}");
+        (out, err)
+    };
+    for t in tiers() {
+        let (out, _) = run(&t);
+        let nine = "o=0,0,0,16,0,0,0 n=0 z=16 tb=0 h=0 m=0";
+        assert!(out.contains(nine), "{t:?}: {out}");
+        for (scope, z) in [("--two-state", 16), ("--two-state=pkcmp", 0)] {
+            for (fill, x) in [(None, 0), (Some("--init-x=1"), 16)] {
+                for cycle in [None, Some("--cycle"), Some("--cycle=pkcmp")] {
+                    if cycle == Some("--cycle=pkcmp") && scope == "--two-state" {
+                        continue;
+                    }
+                    let mut flags = vec![scope];
+                    flags.extend(&t);
+                    flags.extend(fill);
+                    flags.extend(cycle);
+                    let (out, _) = run(&flags);
+                    let want = format!("o=8,8,8,0,{x},0,16 n=0 z={z} tb=0 h=0 m=16");
+                    assert!(out.contains(&want), "{flags:?}: {out}");
+                }
+            }
+        }
+    }
+    let (_, err) = run(&["--cycle", "--two-state", "--cycle-report"]);
+    assert!(
+        err.contains("cycle mode: 9 of 16 processes run cycle-based")
+            && err.contains("E4101 a call of `pk_n`, whose package code stays four-state there"),
+        "{err}"
+    );
+    let (_, err) = run(&["--cycle=pkcmp", "--two-state=pkcmp", "--cycle-report"]);
+    assert!(
+        err.contains("cycle mode: 9 of 16 processes run cycle-based")
+            && err.contains("E4101 a call of `pk_h`, whose package code stays four-state there"),
+        "{err}"
+    );
 }

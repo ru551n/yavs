@@ -2,8 +2,8 @@
 -- drives only 0 and 1 are read without a map; one with two drivers, a driver that can drive 'Z'
 -- (a literal, an aggregate, a constant, through an alias of an unresolved signal), forced, fed
 -- through a port by a source that does not qualify or by an out port besides its own driver, or
--- driven by four-state code (a package's procedure through a signal out or inout parameter, in a
--- process or a concurrent call; a record or slice variable it wrote) is still mapped ('1' and 'H'
+-- driven through a procedure call (a package's procedure through a signal out or inout parameter,
+-- in a process or a concurrent call; a record or slice variable it wrote) is still mapped ('1' and 'H'
 -- are 1, anything else 0), as is one of an inout port (of the design under test, of an instance
 -- in it). `ones` counts the elements read as 1, and those read as 0 in hundreds.
 library ieee;

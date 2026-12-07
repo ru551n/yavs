@@ -3985,48 +3985,109 @@ impl Gen<'_> {
                     self.b.create_block(),
                     self.b.create_block(),
                 );
-                // Memory holds every word before the branches; each starts from the words in
-                // registers, stores what it changed before the join, and the join reads those
-                // from memory again. (Dead words are not in registers: see `Gen::op`.)
-                let dirty: Vec<(i32, Value)> = (self.cache.iter_mut())
-                    .filter(|(_, (_, d))| *d)
-                    .map(|(&off, (v, d))| {
-                        *d = false;
-                        (off, *v)
-                    })
-                    .collect();
-                for (off, v) in dirty {
-                    self.store(off, v);
-                }
-                self.b.ins().brif(c, t, &[], e, &[]);
-                let before = self.cache.clone();
-                let mut touched = Vec::new();
-                for (blk, body) in [(t, then), (e, else_)] {
-                    self.b.switch_to_block(blk);
-                    self.b.seal_block(blk);
-                    self.cache = before.clone();
-                    self.ops(body);
-                    let made: Vec<(i32, Value, bool)> = (self.cache.iter())
-                        .filter(|(off, x)| before.get(off) != Some(x))
-                        .map(|(&off, &(v, d))| (off, v, d))
-                        .collect();
-                    for (off, v, d) in made {
-                        if d {
-                            self.store(off, v);
-                        }
-                        touched.push(off);
-                    }
-                    // Words the branch dropped (it wrote them in memory) are stale after it too.
-                    touched.extend(before.keys().filter(|k| !self.cache.contains_key(k)));
-                    self.b.ins().jump(j, &[]);
-                }
-                self.b.switch_to_block(j);
-                self.b.seal_block(j);
-                self.cache = before;
-                for off in touched {
-                    self.cache.remove(&off);
-                }
+                let end = self.pos + weight_of(op) as u32 - 1;
+                self.if_join(c, (t, e, j), end, then, else_);
             }
+        }
+    }
+
+    /// `Op::If` with words kept in registers across it. Each branch starts from the words in
+    /// registers before it, changed ones too (memory is behind only where they are clean). A word
+    /// the then branch ends with, changed or not in memory, that an operation after the `if` reads
+    /// goes to the join as a block parameter (the else branch hands its own value, or loads it);
+    /// other changed state is stored at the end of its branch, and a word both branches end with
+    /// alike, in memory, stays in registers. No block but the branches' own: compile time grows
+    /// with blocks.
+    fn if_join(
+        &mut self,
+        c: Value,
+        (t, e, j): (CBlock, CBlock, CBlock),
+        end: u32,
+        then: &[Op],
+        else_: &[Op],
+    ) {
+        // Read by an operation after the `if` (its last nested one is `end`).
+        let after = |g: &Self, off: i32| g.last.get(&off).is_some_and(|&i| i > end);
+        self.b.ins().brif(c, t, &[], e, &[]);
+        let before = self.cache.clone();
+        self.b.switch_to_block(t);
+        self.b.seal_block(t);
+        self.ops(then);
+        let tc = std::mem::replace(&mut self.cache, before.clone());
+        // Handed on: (word, then's value, whether then holds it unstored): read after the `if`,
+        // and changed or unstored by the then branch.
+        let handed: Vec<(i32, Value, bool)> = (tc.iter())
+            .filter(|&(&off, &(v, d))| {
+                after(self, off) && (d || before.get(&off).is_some_and(|b| b.0 != v))
+            })
+            .map(|(&off, &(v, d))| (off, v, d))
+            .collect();
+        self.branch_end(&tc, &handed, |g, off| after(g, off));
+        let params: Vec<Value> = (handed.iter())
+            .map(|h| {
+                let ty = self.b.func.dfg.value_type(h.1);
+                self.b.append_block_param(j, ty)
+            })
+            .collect();
+        let args: Vec<cranelift_codegen::ir::BlockArg> =
+            handed.iter().map(|h| h.1.into()).collect();
+        self.b.ins().jump(j, &args);
+        self.b.switch_to_block(e);
+        self.b.seal_block(e);
+        self.ops(else_);
+        let ec = std::mem::take(&mut self.cache);
+        self.branch_end(&ec, &handed, |g, off| after(g, off));
+        let mut args: Vec<cranelift_codegen::ir::BlockArg> = Vec::new();
+        let mut dirty = Vec::new();
+        for &(off, _, d) in &handed {
+            let (v, de) = match ec.get(&off) {
+                Some(&x) => x,
+                None => {
+                    // Memory holds it on this path: the branch forgot or flushed it.
+                    self.read_memory(off, 1);
+                    let (a, o) = self.at(off);
+                    (self.b.ins().load(I64, MemFlagsData::trusted(), a, o), false)
+                }
+            };
+            args.push(v.into());
+            dirty.push(d || de);
+        }
+        self.b.ins().jump(j, &args);
+        self.b.switch_to_block(j);
+        self.b.seal_block(j);
+        // Alike at both ends and in memory on both paths (`branch_end` stored the changed ones).
+        let alike: Vec<(i32, Value)> = (tc.iter())
+            .filter(|(off, (v, _))| {
+                !handed.iter().any(|h| h.0 == **off)
+                    && ec.get(off).is_some_and(|x| x.0 == *v)
+                    && (self.state(**off) || after(self, **off))
+            })
+            .map(|(&off, &(v, _))| (off, v))
+            .collect();
+        for (off, v) in alike {
+            self.keep_in(off, v, false);
+        }
+        for ((h, p), d) in handed.iter().zip(params).zip(dirty) {
+            self.keep_in(h.0, p, d);
+        }
+    }
+
+    /// The end of a branch of `if_join`: its changed words not `handed` on that hold state or a
+    /// later operation reads go to memory (a scratch word read only before the join is dead).
+    fn branch_end(
+        &mut self,
+        cache: &BTreeMap<i32, (Value, bool)>,
+        handed: &[(i32, Value, bool)],
+        after: impl Fn(&Self, i32) -> bool,
+    ) {
+        let dirty: Vec<(i32, Value)> = (cache.iter())
+            .filter(|&(&off, &(_, d))| {
+                d && (self.state(off) || after(self, off)) && !handed.iter().any(|h| h.0 == off)
+            })
+            .map(|(&off, &(v, _))| (off, v))
+            .collect();
+        for (off, v) in dirty {
+            self.store(off, v);
         }
     }
 

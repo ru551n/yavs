@@ -4033,6 +4033,38 @@ fn ifs_on_one_condition_join_and_look_alike_ones_do_not() {
     }
 }
 
+/// Words kept in registers across `if`s: variables changed before an `if` and in one branch,
+/// nested branches writing different words, an element at a run-time index written in a nested
+/// branch, registers assigned in some branches. Both contracts, widths 1 to 128, and with one and
+/// two words in registers (flushes inside the branches).
+#[test]
+fn words_in_registers_cross_ifs_as_in_memory() {
+    let dir = tempdir("cycle-ifjoin");
+    analyze(&dir, "ifjoin.vhd", include_str!("cycle/ifjoin.vhd"));
+    for w in [1, 63, 64, 65, 128] {
+        let g = format!("-gW={w}");
+        for t in tiers() {
+            let t = [&t[..], &[&g[..]]].concat();
+            let (normal, _) = run(&dir, &t, "cycle_ifjoin");
+            assert_eq!(normal.len(), 40, "{w} {t:?} {normal:?}");
+            for mode in [&["--cycle"][..], &["--cycle", "--two-state"]] {
+                let (cycle, err) = run(&dir, &[&t[..], mode].concat(), "cycle_ifjoin");
+                assert_eq!(cycle, normal, "width {w} {t:?} {mode:?}\n{err}");
+                assert!(
+                    err.contains("cycle mode: 2 of 4 processes run cycle-based"),
+                    "{w}: {err}"
+                );
+            }
+        }
+        let flags = ["--tier=interp", &g, "--cycle", "--two-state"];
+        let (normal, _) = run(&dir, &["--tier=interp", &g], "cycle_ifjoin");
+        for cap in ["1", "2"] {
+            let (cycle, err) = run_vars(&dir, &flags, "cycle_ifjoin", &[("YAVS_CYCLE_REGS", cap)]);
+            assert_eq!(cycle, normal, "width {w}, {cap} words in registers\n{err}");
+        }
+    }
+}
+
 /// `if`s on one condition join in the members of a loop group too: a vector written bit by bit
 /// under one signal joins; `if`s under a variable each branch changes, and conditions computed
 /// alike from other values, stay apart. Both contracts, with blocks skipped and not.

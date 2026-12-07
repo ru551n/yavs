@@ -18233,7 +18233,10 @@ neighbouring blocks had different address values and Cranelift's alias analysis 
   read site at the end of the process's declarative part and mapped there by the same call with the site's salt and
   mode (`Fx::two_shadow`): such a constant no longer changes once processes run, so the bits are those of before. A
   read in a subprogram, of a constant in a frame, or of one above 64 KiB (checked when the process starts if its size
-  is known at run time only) keeps its call.
+  is known at run time only) keeps its call. Such a copy is made without `--init-x` too (2026-12-07): before, a read
+  there mapped at every read as a read from outside (`To01`), which the zero fill gives bit for bit, and a register
+  reset `v := r_init` from a record constant whose type a generic sizes (analysis cannot fold it) paid one record
+  map per process run.
 - **A memoised function that loops stays a call** (2026-11-28, with A87): the inliner leaves a call of a pure function
   the memo of pure calls answers and whose own body loops and calls (`Program::memo_keeps_call`). Inlined, every call
   runs the loop: a trace's instruction decoder, a scan of a constant table, became small enough to inline once its

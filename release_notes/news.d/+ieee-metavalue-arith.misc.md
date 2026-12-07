@@ -1,0 +1,1 @@
+Arithmetic with `+`, `-` and `*` of `numeric_std` on vectors of up to 64 elements that hold a metavalue now returns its all-`X` result directly, so designs where `U` or `X` flows through arithmetic simulate faster.

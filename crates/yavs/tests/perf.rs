@@ -787,6 +787,30 @@ fn ieee_paths_check(r: &Run, mut bounds: Vec<(String, Bound)>) {
     check_bounds("ieee_paths", r, &b);
 }
 
+/// numeric_std `+`, `-` and `*` with a metavalue in an operand of up to 64 elements take the
+/// all-`X` path: no general path for any key.
+#[test]
+fn ieee_meta() {
+    let d = tempdir("ieee_meta");
+    let r = run_design(
+        &d,
+        "ieee_meta",
+        include_str!("perf/ieee_meta.vhd"),
+        "interp",
+        &[],
+    );
+    assert_eq!(r.code, 0, "ieee_meta: {}", r.all());
+    assert!(r.all().contains("sum=2350"), "ieee_meta: {}", r.all());
+    let b = table_bounds(&r, "ieee_general.", &[]);
+    assert!(
+        b.len() >= 8,
+        "ieee_meta: {} `ieee_general` counters",
+        b.len()
+    );
+    let b: Vec<(&str, Bound)> = b.iter().map(|(k, b)| (k.as_str(), *b)).collect();
+    check_bounds("ieee_meta", &r, &b);
+}
+
 #[test]
 fn ieee_paths() {
     let d = tempdir("ieee_paths");

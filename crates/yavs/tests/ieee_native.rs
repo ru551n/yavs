@@ -1590,6 +1590,71 @@ fn native_mul_integer_numeric_bit_matches_bodies() {
     diff_run("mul_integer_bit", &src, "t", "2008", 500);
 }
 
+/// `+`, `-` and `*` with a metavalue in either operand (the all-`X` path of operands of up to 64
+/// elements and the general path beyond): every metavalue at the first, a middle and the last
+/// element, lengths 1, 63, 64, 65 and 128 in pairs, both directions, the integer forms with an
+/// integer that fits and one that does not (the truncation warning still comes first), 1993 and 2008.
+fn meta_arith_body(lens: &[usize]) -> String {
+    let pats = |n: usize, k: usize| -> Vec<String> {
+        let alt: Vec<char> = (0..n).map(|i| if i % 3 == 0 { '1' } else { '0' }).collect();
+        let mut v = vec![alt.iter().collect::<String>()];
+        for (j, at) in [0, n / 2, n - 1].into_iter().enumerate() {
+            let mut p = alt.clone();
+            p[at] = b"UXZW-"[(j + k) % 5] as char;
+            v.push(p.into_iter().collect());
+        }
+        v
+    };
+    let mut body = String::new();
+    let mut k = 0;
+    for (f, signed) in [("uv", false), ("gv", true)] {
+        for &a in lens {
+            for &b in lens {
+                k += 1;
+                for x in pats(a, k) {
+                    for y in pats(b, k + 1) {
+                        if !x.chars().chain(y.chars()).any(|c| "UXZW-".contains(c)) {
+                            continue;
+                        }
+                        let (l, r) = (
+                            format!("{f}(\"{x}\", {}, false)", a + 2),
+                            format!("{f}(\"{y}\", {}, true)", b),
+                        );
+                        for op in ["+", "-", "*"] {
+                            let _ = writeln!(body, "    report img({l} {op} {r});");
+                        }
+                    }
+                }
+            }
+            let ints: &[&str] = if signed {
+                &["0", "(-1)", "5", "2147483647", "(-2147483647 - 1)"]
+            } else {
+                &["0", "1", "5", "2147483647"]
+            };
+            for x in pats(a, k).into_iter().skip(1) {
+                let v = format!("{f}(\"{x}\", {}, true)", a + 1);
+                for i in ints {
+                    for op in ["+", "-", "*"] {
+                        let _ = writeln!(body, "    report img({v} {op} {i});");
+                        let _ = writeln!(body, "    report img({i} {op} {v});");
+                    }
+                }
+            }
+        }
+    }
+    body
+}
+
+#[test]
+fn native_meta_arithmetic_matches_bodies() {
+    for (std, lens) in [
+        ("2008", vec![1, 63, 64, 65, 128]),
+        ("1993", vec![1, 64, 65]),
+    ] {
+        diff_run("meta_arith", &tb(&meta_arith_body(&lens)), "t", std, 500);
+    }
+}
+
 /// A negative `NATURAL` operand is the body's subtype error, also when the vector is null; each
 /// case is its own run since the error ends it.
 #[test]

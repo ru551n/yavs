@@ -260,6 +260,75 @@ pub(crate) fn put_small(
     })
 }
 
+/// The element count of array operand `i` when it has 1 to 64 elements, and whether one of them
+/// is a metavalue (not `0 1 L H`).
+#[inline(always)]
+fn small_meta(m: &Machine, a: &[u64], i: usize) -> Option<(usize, bool)> {
+    let &[data, left, right, d] = a.get(i..i + ARRAY_REGS)? else {
+        return None;
+    };
+    let (lo, hi) = if d == 1 { (right, left) } else { (left, right) };
+    let n = usize::try_from((hi as i64).checked_sub(lo as i64)?)
+        .ok()?
+        .checked_add(1)?;
+    if n > 64 {
+        return None;
+    }
+    let [_, p1, _, p3] = block4(m, data)?;
+    let mask = low1(n);
+    Some((n, !p3 & p1 & mask != mask))
+}
+
+/// `numeric_std` `+`, `-` and `*` where an array operand of 1 to 64 elements has a metavalue: the
+/// bodies' `TO_01 (.., 'X')` gives all `X`, `(n-1 downto 0)`, with no report. `n` takes the operand
+/// lengths (the integer of a mixed form has been converted at the vector's length and fits it, so
+/// its `TO_SIGNED`/`TO_UNSIGNED` warns nothing); `None` for anything else.
+fn meta_x<const FORM: u8, const SIGNED: bool>(
+    m: &mut Machine,
+    a: &[u64],
+    n: impl Fn(usize, usize) -> usize,
+) -> Option<u64> {
+    let (ln, rn, meta) = match FORM {
+        0 => {
+            let ((ln, lm), (rn, rm)) = (small_meta(m, a, 0)?, small_meta(m, a, A1)?);
+            (ln, rn, lm || rm)
+        }
+        1 => {
+            let (ln, lm) = small_meta(m, a, 0)?;
+            fit_bits(nat_or_int(cell(a, A1)?, SIGNED)?, ln, SIGNED)?;
+            (ln, ln, lm)
+        }
+        _ => {
+            let (rn, rm) = small_meta(m, a, 1)?;
+            fit_bits(nat_or_int(cell(a, 0)?, SIGNED)?, rn, SIGNED)?;
+            (rn, rn, rm)
+        }
+    };
+    if !meta {
+        return None;
+    }
+    let n = n(ln, rn);
+    if n > 64 {
+        return None;
+    }
+    let mask = low1(n);
+    // `X` is code 1: plane 0 only.
+    m.temp_words(|fat| {
+        [
+            fat + 16 + DOPE_DIM_BYTES,
+            fat + 16,
+            n as u64 - 1,
+            0,
+            1,
+            mask,
+            0,
+            0,
+            0,
+        ]
+    })
+    .ok()
+}
+
 /// [`put_small`] with the bounds `(n-1 downto 0)` ([`Vh::down`]).
 #[inline(always)]
 pub(crate) fn put_down(m: &mut Machine, n: usize, bits: u64) -> R<u64> {
@@ -2189,7 +2258,8 @@ fn fast_add<const SUB: bool, const SIGNED: bool, const FORM: u8>(
     let (n, x, y) = match FORM {
         0 => {
             let (Some(l), Some(r)) = (small(m, a, 0), small(m, a, A1)) else {
-                return wide::add(m, a, SUB, SIGNED, 0);
+                return meta_x::<0, SIGNED>(m, a, usize::max)
+                    .or_else(|| wide::add(m, a, SUB, SIGNED, 0));
             };
             let n = l.n.max(r.n);
             (
@@ -2200,14 +2270,16 @@ fn fast_add<const SUB: bool, const SIGNED: bool, const FORM: u8>(
         }
         1 => {
             let Some(l) = small(m, a, 0) else {
-                return wide::add(m, a, SUB, SIGNED, 1);
+                return meta_x::<1, SIGNED>(m, a, usize::max)
+                    .or_else(|| wide::add(m, a, SUB, SIGNED, 1));
             };
             let i = nat_or_int(cell(a, A1)?, SIGNED)?;
             (l.n, l.bits, fit_bits(i, l.n, SIGNED)?)
         }
         _ => {
             let Some(r) = small(m, a, 1) else {
-                return wide::add(m, a, SUB, SIGNED, 2);
+                return meta_x::<2, SIGNED>(m, a, usize::max)
+                    .or_else(|| wide::add(m, a, SUB, SIGNED, 2));
             };
             let i = nat_or_int(cell(a, 0)?, SIGNED)?;
             (r.n, fit_bits(i, r.n, SIGNED)?, r.bits)
@@ -2230,20 +2302,23 @@ fn fast_mul<const SIGNED: bool, const FORM: u8>(m: &mut Machine, a: &[u64]) -> O
     let ((ln, lb), (rn, rb)) = match FORM {
         0 => {
             let (Some(l), Some(r)) = (small(m, a, 0), small(m, a, A1)) else {
-                return wide::mul(m, a, SIGNED, 0);
+                return meta_x::<0, SIGNED>(m, a, |l, r| l + r)
+                    .or_else(|| wide::mul(m, a, SIGNED, 0));
             };
             ((l.n, l.bits), (r.n, r.bits))
         }
         1 => {
             let Some(l) = small(m, a, 0) else {
-                return wide::mul(m, a, SIGNED, 1);
+                return meta_x::<1, SIGNED>(m, a, |l, r| l + r)
+                    .or_else(|| wide::mul(m, a, SIGNED, 1));
             };
             let i = nat_or_int(cell(a, A1)?, SIGNED)?;
             ((l.n, l.bits), (l.n, fit_bits(i, l.n, SIGNED)?))
         }
         _ => {
             let Some(r) = small(m, a, 1) else {
-                return wide::mul(m, a, SIGNED, 2);
+                return meta_x::<2, SIGNED>(m, a, |l, r| l + r)
+                    .or_else(|| wide::mul(m, a, SIGNED, 2));
             };
             let i = nat_or_int(cell(a, 0)?, SIGNED)?;
             ((r.n, fit_bits(i, r.n, SIGNED)?), (r.n, r.bits))

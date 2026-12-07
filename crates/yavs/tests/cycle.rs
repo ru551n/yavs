@@ -4072,6 +4072,43 @@ fn ifs_join_in_loop_groups_and_changed_conditions_do_not() {
     assert!(err.contains("a loop group of 2 processes"), "{err}");
 }
 
+/// A settle of many steps whose mark at the edge holds most of them (nine in ten of its operations)
+/// runs only those and the steps without members, by their bits: the same values as the normal
+/// mode, at every width, tier and block-skip mode, in both contracts. Without the skip check, which
+/// runs every step, and with the guards the region chose.
+#[test]
+fn a_dense_mark_runs_the_marked_steps_alone() {
+    let dir = tempdir("cycle-densemark");
+    analyze(&dir, "densemark.vhd", include_str!("cycle/densemark.vhd"));
+    for w in [1, 63, 64, 65, 128] {
+        let g = format!("-gW={w}");
+        for t in tiers() {
+            let t = [&t[..], &[&g[..]]].concat();
+            let (normal, _) = run(&dir, &t, "cycle_densemark");
+            assert_eq!(normal.len(), 24, "{w} {t:?} {normal:?}");
+            for mode in [&["--cycle", "--two-state"][..], &["--cycle"]] {
+                for skip in ["off", "on", "flip"] {
+                    let (cycle, err) = run_vars(
+                        &dir,
+                        &[&t[..], mode].concat(),
+                        "cycle_densemark",
+                        &[
+                            ("YAVS_CYCLE_BLOCKSKIP", skip),
+                            ("YAVS_CYCLE_SKIP_CHECK", ""),
+                            ("YAVS_CYCLE_GUARD", ""),
+                        ],
+                    );
+                    assert_eq!(cycle, normal, "width {w} {t:?} {mode:?} {skip}\n{err}");
+                    assert!(
+                        err.contains("cycle mode: 59 of 61 processes run cycle-based"),
+                        "{w}: {err}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Globally static calls on bits and slices of elements of constant arrays, folded from
 /// elaboration's values: an element has its subtype's index range, also when bit-string literals
 /// (`0 to n - 1`) gave it. Elaboration had read them by the literal's range (found by the fuzzer).

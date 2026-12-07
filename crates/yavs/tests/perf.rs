@@ -234,6 +234,14 @@ case!(
     &["--two-state", "--init-x=1"],
     [("two_lit_calls", Max(3)), ("two_lit_rec_mapped", Max(2))]
 );
+// `--two-state` without `--init-x`: record constants whose type a generic sizes, read whole at every
+// edge, map once per process and read site, as under `--init-x` (600 calls before).
+case!(
+    two_state_constmap,
+    "acc=2100",
+    &["--two-state"],
+    [("two_map_calls", Max(0)), ("two_lit_calls", Max(2))]
+);
 // A pure function scanning a constant table, called with six arguments in turn, stays a call the
 // memo of pure calls answers: inlined, its loop ran at every call (16695 ops).
 case!(

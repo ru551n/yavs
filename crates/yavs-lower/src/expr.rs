@@ -624,6 +624,14 @@ impl<'a> Fx<'a, '_> {
                 (V::A(..), None) => Err(self.cx.ice(span, "a two-state array without a type")),
             };
         }
+        // A whole constant without `--init-x` maps once per process too: the zero fill maps it as a
+        // read from outside (`To01`) does.
+        if constant
+            && let (V::A(..), Some(tid), ExprKind::Obj(d)) = (v, tid, &e.kind)
+            && let Some(v) = self.two_shadow(id, *d, (v, tid), flat, mode, span)?
+        {
+            return Ok(v);
+        }
         if !from_outside && !lit {
             return Ok(v);
         }

@@ -82,3 +82,113 @@ fn same_result_with_and_without_huge_pages() {
         }
     }
 }
+
+const CALLS: &str = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity near is end;
+architecture a of near is
+  signal clk : std_ulogic := '0';
+  signal k : natural := 0;
+  signal v : std_ulogic_vector(70 downto 0) := (others => 'U');
+  signal w : unsigned(15 downto 0) := (others => '0');
+  function mix(x : unsigned; y : natural) return unsigned is
+  begin
+    return x + resize(to_unsigned(y, x'length) * 3, x'length);
+  end;
+begin
+  clk <= not clk after 5 ns when k < 30;
+  process (clk)
+  begin
+    if rising_edge(clk) then
+      k <= k + 1;
+      v <= v(69 downto 0) & std_ulogic'val(k mod 9);
+      w <= mix(w, k);
+    end if;
+  end process;
+  process (clk)
+  begin
+    if falling_edge(clk) then
+      report integer'image(k) & " " & to_hstring(w) & " " & to_string(v(8 downto 0));
+    end if;
+  end process;
+end;
+"#;
+
+/// Only Linux x86_64 has the code arena.
+const ARENA: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+/// (functions linked from the cache, functions compiled and stored) of a `--verbose` run.
+fn cache_stats(err: &str) -> (usize, usize) {
+    let l = err
+        .lines()
+        .find(|l| l.contains("linked from the compilation cache"))
+        .unwrap_or_else(|| panic!("no cache note: {err}"));
+    let n: Vec<usize> = l
+        .split_whitespace()
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    (n[0], n[1])
+}
+
+/// Calls to the runtime are direct where the arena is near the executable and indirect where
+/// `YAVS_CLIFT_FAR=1` puts it anywhere: freshly compiled code and code linked from the cache give
+/// the interpreter's result.
+#[test]
+fn runtime_calls_near_and_far_compiled_and_cached() {
+    let yavs = env!("CARGO_BIN_EXE_yavs");
+    let d = tempdir("clift_near_calls");
+    std::fs::write(d.join("n.vhd"), CALLS).expect("write");
+    let run = |lib: &str, tier: &str, far: bool| {
+        let mut c = Command::new(yavs);
+        c.current_dir(&d)
+            .env("YAVS_CLIFT_FAR", if far { "1" } else { "0" })
+            .args(["--color", "never", "run", "--std=2008", "--verbose"])
+            .arg(format!("--work=work:{lib}"))
+            .args([tier, "near"]);
+        let o = c.output().expect("run");
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{err}");
+        (String::from_utf8_lossy(&o.stdout).into_owned(), err)
+    };
+    for lib in ["lib_near", "lib_far"] {
+        let a = Command::new(yavs)
+            .current_dir(&d)
+            .args([
+                "analyze",
+                "--std=2008",
+                &format!("--work=work:{lib}"),
+                "n.vhd",
+            ])
+            .output()
+            .expect("analyze");
+        assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    }
+    // (The note says how the code calls the runtime: directly when the arena is near.)
+    let calls = |far: bool| {
+        if far || !ARENA {
+            "calls to the runtime indirect"
+        } else {
+            "calls to the runtime direct"
+        }
+    };
+    let want = run("lib_near", "--tier=interp", false).0;
+    assert_eq!(want.matches("Note").count(), 30, "{want}");
+    // Each placement makes its own bodies (the call form is part of them): compiled, stored, then
+    // linked from the cache, in either order in one library.
+    for (lib, first) in [("lib_near", false), ("lib_far", true)] {
+        for far in [first, !first] {
+            let (got, err) = run(lib, "--tier=clift", far);
+            assert_eq!(got, want, "compiled, far {far}");
+            assert!(err.contains(calls(far)), "{err}");
+            // (Without the arena both placements make the same bodies: the second one links.)
+            let (_, stored) = cache_stats(&err);
+            assert!(stored > 0 || (far != first && !ARENA), "{err}");
+            let (got, err) = run(lib, "--tier=clift", far);
+            assert_eq!(got, want, "linked, far {far}");
+            assert!(err.contains(calls(far)), "{err}");
+            assert_eq!(cache_stats(&err).1, 0, "{err}");
+        }
+    }
+}

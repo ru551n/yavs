@@ -18488,3 +18488,37 @@ Two patterns took bytes there for nothing.
 - **Test.** `crates/yavs/tests/clift_read_covers.rs`: short reads after wide temporaries full of metavalues; a read
   that wrote three of its four planes fails it only with the zeroing dropped.
 - **Who decided.** Agent, under the orchestrator's go for the IPC hunt (2026-12-07).
+
+## Cranelift: direct calls to the runtime (yavs-clift `lower.rs` `near_calls`, yavs-rt `hugezone::reserve`, 2026-12-07)
+
+Written by Claude (agent lukas-cbr). Sampled precisely (instruction-based sampling of retired branches), generated code
+holds 26 percent of the branch mispredictions of a large CPU design, 31 percent of another; a quarter of those were calls
+into the runtime. cranelift-jit makes position-independent code, and a callee it does not define is reached through a
+table entry: `mov entry(%rip), %rax; call *%rax`. An indirect call that the branch target buffer has lost is predicted
+as no branch and found out only when it executes: 20 to 28 percent of those calls mispredicted on the large designs,
+7 to 8 percent of all mispredictions. Direct calls in the same code (to native variants of the module) mispredicted
+none: a direct call the buffer lost is redirected at decode.
+
+- **Placement.** `hugezone::reserve(near)` asks for the arena just below the executable (128 MiB of room for its
+  text, 2 MiB aligned, so the zone starts where the mapping does); below it because the heap grows up from the
+  executable's end. Where that range is taken the kernel puts it elsewhere, as before. Code and data zones and the
+  executable's text then lie within 2 GiB.
+- **Calls.** When the whole code zone is within reach of the executable (`arena_near`, decided once per JIT), the
+  runtime's callbacks (the `imp` list of `Jit::new`) are colocated in every lowered function (`near_calls`, at the end
+  of `Jit::lower`, so inlined bodies too) and in the cold stubs: `call rel32`. A far arena (`YAVS_CLIFT_FAR=1`, a
+  taken range, `YAVS_CLIFT_HUGE=0`, other hosts) keeps the GOT call: colocated calls there go through one veneer each
+  (a direct call to an indirect jump), measured worse than the GOT call (GRLIB 19 percent more mispredictions). The
+  call form is part of the body, so of the cache key, and of `pre_target`, so pre-keys of one placement never name
+  the other's code. `--verbose` says `calls to the runtime direct` or `indirect`. The id symbols of `Jit::slot` are
+  not callbacks and keep their entry.
+- **Measured** (bench builds, 6 rounds, three warm worlds with an A/A pair, core claimed, forced `--tier=clift`):
+  Microwatt cycles 1.7 percent fewer (A/A 0.25), branch mispredictions 12 percent fewer, indirect ones 74 percent
+  fewer; GRLIB cycles 2.9 percent fewer (A/A 1.9), mispredictions 20 percent fewer; decoder redirects 15 percent
+  more on both (the lost calls now fixed at decode); instructions 0.2 to 0.3 percent fewer. Under `--tier=auto`
+  cycles vary 10 to 25 percent per run on the shared host: GRLIB (8 rounds) 5 percent fewer mispredictions, cycles
+  0.9 percent fewer (A/A 2.8); Microwatt `--two-state` 6 percent fewer mispredictions, cycles 3.6 percent fewer in 3
+  rounds (A/A 1.5); NEORV32 and an accelerator testbench level. Output identical.
+- **Test.** `crates/yavs/tests/clift_hugearena.rs` `runtime_calls_near_and_far_compiled_and_cached`: near and far
+  (`YAVS_CLIFT_FAR=1`) arenas in both orders in one library, each compiled and then linked from the cache, give the
+  interpreter's output and the expected `--verbose` call form (fails with the knob ignored or with near calls off).
+- **Who decided.** Agent, under the orchestrator's go for the branch-misprediction hunt (2026-12-07).

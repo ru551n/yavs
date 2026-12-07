@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::mem::{offset_of, size_of};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cranelift_codegen::inline::{Inline, InlineCommand};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -204,6 +205,9 @@ pub struct Jit {
     /// `YAVS_CLIFT_PERFMAP=1`: the functions defined and not yet written to `/tmp/perf-<pid>.map`
     /// (name, id, code size), so that `perf report` names the generated code.
     perfmap: Option<Vec<PerfEntry>>,
+    /// The runtime's callbacks and whether they are called directly (`near_calls`).
+    callbacks: HashSet<u32>,
+    near: bool,
     /// The functions the policy compiles with the one being compiled: other callees get no variant
     /// of their own here (they are called through `Mem::ntab`); none: all (`compile`).
     allowed: Option<HashSet<FuncId>>,
@@ -575,6 +579,42 @@ fn flag(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+/// Calls of the runtime's callbacks are `call rel32` when all the code arena is within reach of
+/// the executable (`yavs_rt::hugezone::reserve` places it there): an indirect call through a GOT
+/// entry mispredicted whenever the branch target buffer had lost it. A far arena keeps the GOT
+/// call (a veneer per call, cranelift-jit's way out of range, mispredicted more). Set per JIT.
+static NEAR_CALLS: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process's code arena reaches the runtime with direct calls.
+fn arena_near() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return crate::hugearena::near(yavs_rt_step as *const () as usize);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    false
+}
+
+/// How compiled code calls the runtime (`--verbose`): `direct` or `indirect`.
+pub fn runtime_calls() -> &'static str {
+    if NEAR_CALLS.load(Ordering::Relaxed) {
+        "direct"
+    } else {
+        "indirect"
+    }
+}
+
+/// Mark `func`'s references to the callbacks colocated (`near`, `NEAR_CALLS`).
+fn near_calls(func: &mut ir::Function, callbacks: &HashSet<u32>, near: bool) {
+    if !near {
+        return;
+    }
+    for d in func.stencil.dfg.ext_funcs.values_mut() {
+        if let ir::ExternalName::User(r) = d.name {
+            let n = &func.params.user_named_funcs()[r];
+            d.colocated |= n.namespace == 0 && callbacks.contains(&n.index);
+        }
+    }
+}
+
 /// A stub `name` of the convention that keeps every register, around a callback of a cold path that
 /// comes back to the hot path: without a call that clobbers, the hot path does not spill what it
 /// holds over that block. The callback gets the stub's parameters, with the constants `fixed`
@@ -597,6 +637,7 @@ fn cold_stub(
         .params
         .extend(params.iter().map(|&t| AbiParam::new(t)));
     let fr = module.declare_func_in_func(callback, &mut ctx.func);
+    ctx.func.dfg.ext_funcs[fr].colocated = NEAR_CALLS.load(Ordering::Relaxed);
     {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
         let e = b.create_block();
@@ -749,14 +790,19 @@ impl Jit {
         if let Some(p) = crate::hugearena::provider() {
             b.memory_provider(p);
         }
+        let near = arena_near();
+        NEAR_CALLS.store(near, Ordering::Relaxed);
         let mut module = JITModule::new(b);
+        let mut callbacks = HashSet::new();
         let mut imp = |name: &str, params: &[Type], ret: Option<Type>| {
             let mut s = module.make_signature();
             s.params.extend(params.iter().map(|&t| AbiParam::new(t)));
             s.returns.extend(ret.map(AbiParam::new));
-            module
+            let id = module
                 .declare_function(name, Linkage::Import, &s)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            callbacks.insert(id.as_u32());
+            Ok::<_, String>(id)
         };
         let step = imp(STEP, &[I64, I64, I64, I32], Some(I32))?;
         let host = imp(HOST, &[I64, I64, I64, I64, I64, I32], Some(I64))?;
@@ -879,7 +925,7 @@ impl Jit {
         let pre_target = crate::cache::pre_target(
             module.isa(),
             &format!(
-                "{:?} {:?} {:?}",
+                "{:?} {:?} {:?} near {near}",
                 inlcmp_mode(),
                 image_mode(),
                 image_inline()
@@ -925,6 +971,8 @@ impl Jit {
             nmemo: NativeMemo::default(),
             via_ntab: flag("YAVS_CLIFT_NTAB", "0") == "1",
             perfmap: (flag("YAVS_CLIFT_PERFMAP", "0") == "1").then_some(stubs),
+            callbacks,
+            near,
             allowed: None,
             routes: Default::default(),
             frames: HashMap::new(),
@@ -2033,6 +2081,7 @@ impl Jit {
             ctx.inline(inl)
                 .map_err(|e| format!("Cranelift inline: {e:?}"))?;
         }
+        near_calls(&mut ctx.func, &self.callbacks, self.near);
         Ok((ctx, stepped))
     }
 

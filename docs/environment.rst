@@ -617,6 +617,12 @@ Compiled tiers: Cranelift
      - any value
      - unset
      - ``run``
+   * - ``YAVS_CLIFT_FAR``
+     - ``1``: the huge-page arena goes wherever the system puts it, not next to the yavs
+       executable, so compiled code calls the runtime indirectly (tests).
+     - ``0``, ``1``
+     - ``0``
+     - ``run``
    * - ``YAVS_CLIFT_HUGE``
      - ``0``: compiled code stays out of the huge-page arena.
      - ``0``, ``1``

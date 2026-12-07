@@ -17,6 +17,15 @@ struct Provider {
     overflow: SystemMemoryProvider,
 }
 
+/// Whether the arena exists and all of its code reaches `at` with a direct call.
+pub fn near(at: usize) -> bool {
+    ZONES.get().and_then(Option::as_ref).is_some_and(|z| {
+        z.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .code_near(at)
+    })
+}
+
 /// The provider of a new JIT, or `None` to keep the default one.
 pub fn provider() -> Option<Box<dyn JITMemoryProvider + Send>> {
     let zones = ZONES
@@ -24,7 +33,9 @@ pub fn provider() -> Option<Box<dyn JITMemoryProvider + Send>> {
             if std::env::var("YAVS_CLIFT_HUGE").is_ok_and(|v| v == "0") {
                 return None;
             }
-            hugezone::reserve().map(Mutex::new)
+            // `YAVS_CLIFT_FAR=1`: anywhere, so calls to the runtime stay indirect (tests).
+            let near = !std::env::var("YAVS_CLIFT_FAR").is_ok_and(|v| v == "1");
+            hugezone::reserve(near).map(Mutex::new)
         })
         .as_ref()?;
     Some(Box::new(Provider {

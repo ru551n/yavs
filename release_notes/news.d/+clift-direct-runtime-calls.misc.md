@@ -1,0 +1,1 @@
+On Linux x86-64, compiled code now calls the simulator's runtime with direct calls: the processor predicts those far better than the indirect calls used before, so large designs see fewer branch mispredictions.

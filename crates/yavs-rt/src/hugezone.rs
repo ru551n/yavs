@@ -35,6 +35,8 @@ const HUGE_FROM: usize = 256 << 10;
 /// Virtual sizes of the zones (nothing is committed until used).
 const CODE: usize = 1 << 30;
 const DATA: usize = 512 << 20;
+/// Room left between the reservation and a function of the executable: its text before it.
+const NEAR: usize = 128 << 20;
 
 /// Huge-page chunks made, and collapses given up (all arenas of this process).
 pub static CHUNKS: AtomicUsize = AtomicUsize::new(0);
@@ -98,16 +100,25 @@ pub struct Zones {
 /// A fresh reservation, or `None` where the host refuses it: no address space, writable and
 /// executable memory not allowed, or a limit on the address space (1.5 GiB of it could then
 /// make a later allocation of the run fail).
-pub fn reserve() -> Option<Zones> {
+/// `near`: just below the executable where that range is free (below it: the heap grows up from
+/// its end), so code reaches the runtime's functions with a 32-bit displacement (direct calls);
+/// else, and without `near`, where the kernel puts it.
+pub fn reserve(near: bool) -> Option<Zones> {
     let mut lim = [0u64; 2];
     // SAFETY: `lim` is the two words `getrlimit` writes.
     if unsafe { getrlimit(RLIMIT_AS, &mut lim) } != 0 || lim[0] != RLIM_INFINITY {
         return None;
     }
+    // A 2 MiB-aligned hint keeps `base` the start of the mapping.
+    let hint = if near {
+        (reserve as *const () as usize).saturating_sub(NEAR + CODE + DATA + HUGE) & !(HUGE - 1)
+    } else {
+        0
+    };
     // SAFETY: a fresh anonymous reservation; the zones get their protection below.
     let raw = unsafe {
         mmap(
-            std::ptr::null_mut(),
+            std::ptr::without_provenance_mut(hint),
             CODE + DATA + HUGE,
             0,
             MAP_PRIVATE_ANON_NORESERVE,
@@ -140,6 +151,15 @@ pub fn reserve() -> Option<Zones> {
         code: zone(base, CODE),
         data: zone(base + CODE, DATA),
     })
+}
+
+impl Zones {
+    /// Whether every byte of the code zone is within a 32-bit displacement of `at`, with room
+    /// for the rest of the executable's text around it.
+    pub fn code_near(&self, at: usize) -> bool {
+        let reach = |x: usize| x.abs_diff(at) < (1 << 31) - (256 << 20);
+        reach(self.code.start) && reach(self.code.start + self.code.len)
+    }
 }
 
 /// A mapping for one allocation that did not fit its zone, null when refused.

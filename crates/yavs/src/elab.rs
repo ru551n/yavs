@@ -1438,6 +1438,10 @@ fn use_clift(
             eprintln!(
                 "note: --tier=clift: {hits} functions linked from the compilation cache, {stored} compiled and stored"
             );
+            eprintln!(
+                "note: --tier=clift: calls to the runtime {}",
+                yavs_clift::runtime_calls()
+            );
             // Per function size class: count, mean and slowest translation time.
             for (lo, hi) in [(0, 64), (64, 256), (256, 1024), (1024, usize::MAX)] {
                 let ts: Vec<_> = tier

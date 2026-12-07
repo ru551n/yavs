@@ -11792,7 +11792,7 @@ impl Gen<'_> {
         // A slice's length is a guess: `sig_entry` tests it (the slow path where it fails).
         let known = known.or_else(|| self.slices.iter().find(|s| s.0 == sig).map(|s| s.1));
         if let Some(l) = known
-            && !(1..=i64::from(u32::MAX)).contains(&l)
+            && !(0..=i64::from(u32::MAX)).contains(&l)
         {
             // (A native frame is materialised: the interpreter reads it, as `slow` does.)
             if self.nat.is_some() {
@@ -11803,6 +11803,32 @@ impl Gen<'_> {
             return;
         }
         let (slow, join) = self.slow_signal(pc, 0);
+        // A null reference (a port of zero width) reads nothing: only its signal is tested. (A
+        // guessed length, `slices`, is tested like an unknown one.)
+        let null_only = self.kint(Reg(sig.0 + 1)) == Some(0);
+        if null_only || known.is_none_or(|l| l == 0) {
+            let null = self.b.create_block();
+            let go = (!null_only).then(|| self.b.create_block());
+            if let Some(go) = go {
+                let lv = self.ld(Reg(sig.0 + 1));
+                let z = self.b.ins().icmp_imm_s(IntCC::Equal, lv, 0);
+                self.branch(z, null, go);
+            } else {
+                self.b.ins().jump(null, &[]);
+            }
+            self.start(null);
+            let v = self.ld(sig);
+            let base = self.b.ins().ushr_imm_s(v, 32);
+            let n = self.mem_ld(MEM_SIGTAB_LEN);
+            let has = self.b.ins().icmp(IntCC::UnsignedLessThan, base, n);
+            self.guard(has, slow);
+            self.b.ins().jump(join, &[]);
+            let Some(go) = go else {
+                self.start(join);
+                return;
+            };
+            self.start(go);
+        }
         // The form of a reference of this length, when the facts say (`known` is constant then).
         let form = self
             .sig_known(sig)

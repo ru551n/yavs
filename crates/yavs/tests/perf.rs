@@ -1980,6 +1980,14 @@ mod clift {
         };
     }
 
+    // A read of a port of zero width whose length is known only at run time (a generic of the
+    // instance) reads nothing and makes no signal callback (1200 before).
+    clift_case!(
+        null_read,
+        "null_read",
+        "q=35910 35910 63810",
+        [("cb_signal", Max(4))]
+    );
     // A string concatenation in a native frame is one call of `yavs_rt_cat`, not a step.
     clift_case!(
         cat_bytes,

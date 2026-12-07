@@ -3767,8 +3767,8 @@ fn stmt_calls(db: &Db, s: StmtId, out: &mut Vec<LocalCall>) -> bool {
 }
 
 /// The calls of subprograms declared outside a package in `xs`, into `out`; false at an actual
-/// that is a subtype, a subprogram or a package, or an allocator of a subtype (whose default
-/// value may call anything).
+/// that is a subtype, a subprogram or a package, or an allocator of a subtype whose constraint
+/// reads a signal.
 fn exprs_calls(db: &Db, xs: &[ExprId], out: &mut Vec<LocalCall>) -> bool {
     let mut stack: Vec<ExprId> = xs.to_vec();
     while let Some(x) = stack.pop() {
@@ -3839,8 +3839,22 @@ fn exprs_calls(db: &Db, xs: &[ExprId], out: &mut Vec<LocalCall>) -> bool {
             ExprKind::New {
                 init: yavs_sem::hir::NewInit::Value(v),
             } => stack.push(*v),
-            // The default value of an allocated subtype may call anything.
-            ExprKind::New { .. } => return false,
+            // An allocated subtype's default value evaluates the bounds of its constraint; a
+            // bound that reads a signal is not followed.
+            ExprKind::New {
+                init: yavs_sem::hir::NewInit::Subtype(t),
+            } => {
+                let mut bounds = Vec::new();
+                constraint_exprs(&db.subtypes[*t].constraint, &mut bounds);
+                let mut reads = Vec::new();
+                for &b in &bounds {
+                    db.reads(b, &mut reads);
+                }
+                if !reads.is_empty() {
+                    return false;
+                }
+                stack.extend(bounds);
+            }
             ExprKind::Const(_)
             | ExprKind::Obj(_)
             | ExprKind::External(_)

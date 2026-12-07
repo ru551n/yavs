@@ -7757,6 +7757,53 @@ fn logic_feeding_a_delayed_assignment_stays_out() {
     }
 }
 
+/// A model outside the region that allocates its storage (`new`) is scanned for what it reads:
+/// the logic feeding it stays out (E4129), logic it does not read joins, unless an allocator's
+/// constraint reads a signal; against the normal mode at widths 1 to 128.
+#[test]
+fn a_model_with_an_allocator_keeps_out_only_what_it_reads() {
+    let dir = tempdir("cycle-alloc");
+    for w in [1, 63, 64, 65, 128] {
+        analyze(
+            &dir,
+            &format!("alloc{w}.vhd"),
+            &with_width(include_str!("cycle/alloc.vhd"), w),
+        );
+        for t in tiers() {
+            let (normal, _) = run(&dir, &t, "cycle_alloc");
+            let (cycle, err) = run(
+                &dir,
+                &[&t[..], &["--cycle", "--two-state"]].concat(),
+                "cycle_alloc",
+            );
+            assert_eq!(normal.len(), 24, "{w} {t:?} {normal:?}");
+            assert_eq!(cycle, normal, "width {w} {t:?}\n{err}");
+            assert!(
+                err.contains("cycle mode: 2 of 5 processes run cycle-based"),
+                "{w}: {err}"
+            );
+            assert!(
+                row(&err, "cycle_alloc.c <= ...").1.contains("E4129"),
+                "{err}"
+            );
+            assert_eq!(row(&err, "cycle_alloc.d <= ...").0, "cycle-based:", "{err}");
+            // An allocator whose constraint reads a signal: the model may read anything.
+            let (normal, _) = run(&dir, &t, "cycle_alloc_sig");
+            let (cycle, err) = run(
+                &dir,
+                &[&t[..], &["--cycle", "--two-state"]].concat(),
+                "cycle_alloc_sig",
+            );
+            assert_eq!(normal.len(), 24, "{w} {t:?} {normal:?}");
+            assert_eq!(cycle, normal, "width {w} {t:?}\n{err}");
+            for m in ["len", "d"] {
+                let (_, r) = row(&err, &format!("cycle_alloc_sig.{m} <= ..."));
+                assert!(r.contains("E4129"), "{m}: {err}");
+            }
+        }
+    }
+}
+
 /// Slices bounded by variables of known values (fields packed by `lo` and `hi`, an element
 /// written at `lo` in a loop of known iterations) and a branch chosen by a function elaboration
 /// evaluates join the region; a variable given another value on each path, or read by an

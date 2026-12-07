@@ -365,6 +365,52 @@ fn pin_mem(func: &mut ir::Function, at: usize, adopt: bool) {
     }
 }
 
+/// The registers pointer of frame-mode code (entry parameter 1) read from the frame's first slot,
+/// where the entry stored it, by each block up to its next call: one value live through the whole
+/// function was spilled at the top of the frame and reloaded with a 4-byte offset at most uses.
+fn stack_regs(func: &mut ir::Function) {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    let Some(entry) = func.layout.entry_block() else {
+        return;
+    };
+    let regs = func.dfg.block_params(entry)[1];
+    let Some(slot) = func.sized_stack_slots.keys().next() else {
+        return;
+    };
+    let blocks: Vec<(ir::Block, Vec<ir::Inst>)> = func
+        .layout
+        .blocks()
+        .map(|b| (b, func.layout.block_insts(b).collect()))
+        .collect();
+    let mut pos = FuncCursor::new(func);
+    let mut first = true;
+    for (_, insts) in blocks {
+        let mut cur = None;
+        for inst in insts {
+            let uses = pos.func.dfg.inst_args(inst).contains(&regs);
+            // (The entry's store of the parameter itself.)
+            if uses && first && pos.func.dfg.insts[inst].opcode() == ir::Opcode::Store {
+                first = false;
+                continue;
+            }
+            if uses {
+                let loc = pos.func.srcloc(inst);
+                pos.goto_inst(inst);
+                pos.set_srcloc(loc);
+                let v = *cur.get_or_insert_with(|| pos.ins().stack_load(I64, I64, slot, 0));
+                for a in pos.func.dfg.inst_args_mut(inst) {
+                    if *a == regs {
+                        *a = v;
+                    }
+                }
+            }
+            if pos.func.dfg.insts[inst].opcode().is_call() {
+                cur = None;
+            }
+        }
+    }
+}
+
 /// Marks in `to` the blocks the branches made since instruction `seen` lead to, and moves
 /// `seen` to the end.
 fn branched_to(func: &ir::Function, to: &mut Vec<bool>, seen: &mut usize) {
@@ -1960,6 +2006,9 @@ impl Jit {
                 .map_err(|e| e.to_string())?;
             self.last_cov = Some((did, blocks));
         }
+        if !native {
+            stack_regs(&mut ctx.func);
+        }
         if self.pin {
             // Every caller of a native variant has the view in the register already.
             pin_mem(&mut ctx.func, if native { 1 } else { 2 }, native);
@@ -2991,6 +3040,9 @@ fn gen_func(
         frame_hi = Some(b.ins().ishl_imm_s(hi, 32));
         regs
     } else {
+        // The first slot of the frame, so its offset fits a byte (`stack_regs`).
+        let rs = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        b.ins().stack_store(I64, p[1], rs, 0);
         p[1]
     };
     let n = f.code.len();
@@ -4336,7 +4388,12 @@ fn gen_func(
             Inst::Alloc { dst, size } => {
                 let (slow, join) = g.slow_path(pc, &inst);
                 let sz = g.ld(size);
-                let (a, _) = g.temp_alloc(sz, slow);
+                // (No zeroing where the read that follows writes every byte.)
+                let zero = !g
+                    .kint(size)
+                    .and_then(|k| u32::try_from(k).ok())
+                    .is_some_and(|k| g.read_covers(f.code.get(i + 1), dst, k));
+                let (a, _) = g.temp_alloc_z(sz, slow, zero);
                 g.st(dst, a);
                 g.join(join);
             }
@@ -4487,6 +4544,8 @@ fn gen_func(
                 g.b.ins().call(g.imp.mov, &[pd, ps, n]);
                 g.join(join);
             }
+            // A signal read that follows writes every byte: nothing to zero.
+            Inst::Zero { addr, bytes } if g.read_covers(f.code.get(i + 1), addr, bytes) => {}
             // The zeroing of a temporary the optimiser keeps in a process frame (#668).
             Inst::Zero { addr, bytes } => {
                 let (slow, join) = g.slow_path(pc, &inst);
@@ -11202,6 +11261,25 @@ impl Gen<'_> {
         })?;
         let f = facts.sig(sv.sig)?;
         (sv.len >= 1 && sv.off + sv.len <= i64::from(f.len)).then_some((sv, f))
+    }
+
+    /// The `SigRead` next writes all `bytes` at `addr`: every way of a read writes its whole value,
+    /// a logic one in 32-byte plane blocks (the facts know a logic signal: only those have codes or
+    /// planes), any other at least a byte per element.
+    fn read_covers(&self, next: Option<&Inst>, addr: Reg, bytes: u32) -> bool {
+        let Some(&Inst::SigRead { dst, sig }) = next else {
+            return false;
+        };
+        let bytes = i64::from(bytes);
+        if dst != addr || !(1..=32).contains(&bytes) {
+            return false;
+        }
+        let logic = |l: i64| {
+            self.sig_known(sig)
+                .is_some_and(|(sv, f)| sv.len == l && f.es == 0 && (f.planes || f.codes))
+        };
+        self.kint(Reg(sig.0 + 1))
+            .is_some_and(|l| l >= bytes || l >= 1 && logic(l))
     }
 
     /// The element `sv` starts at.

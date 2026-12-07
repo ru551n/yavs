@@ -1,0 +1,1 @@
+Compiled processes no longer clear a temporary that a signal read fills completely right after, and reach their register array with shorter instructions, so the hot code of large designs is smaller and a little faster.

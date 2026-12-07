@@ -18461,3 +18461,30 @@ Written by Claude.
 - **Must-calls in one pass.** `must_calls` searched the body once per distinct callee; it is now one forward must-analysis over bit sets of the callees (meet is intersection at joins, exits intersected), the same answer.
 - **Measured** (instructions of all threads, alternated pairs against an A/A pair, all tests passing): the test runner's VHDL suites level to -0.7 percent on warm passes (inside the A/A band, short tests level), the module suites of a larger accelerator design -0.4 to -1.6 percent warm, the verification library's suite about -0.4 percent warm, cold first runs level.
 - **Not done.** `try_finish_recompile` (Cranelift's decode of stored code, about a tenth of the thread's link work) is inside Cranelift. The adapters `c<id>` still go through the body's key. Store reads still map small entries.
+
+## Cranelift: the registers pointer near the stack pointer, no zeroing before a whole read (yavs-clift `lower.rs` `stack_regs`, `read_covers`, 2026-12-07)
+
+Written by Claude (agent lukas-ipc). On a large CPU design the generated code misses L2 for most of the instruction
+fetches that do (sampled fetches: generated code 24 percent of fetches, 84 percent of L2 code misses; the runtime 15
+percent; instruction TLB misses about none), and the code a run executes is about 1 MB at 80 percent use of its lines.
+Two patterns took bytes there for nothing.
+
+- **The registers pointer.** Frame-mode code took the register array as entry parameter 1 and used that one value
+  everywhere; register allocation spilled it above every explicit stack slot (the drive batch alone is 512 bytes), so
+  each reload had a 4-byte offset (2.5 to 6 percent of the executed bytes of three large designs). `gen_func` now stores
+  it in the frame's first slot, and `stack_regs` gives each block one load from there up to its next call: a 1-byte
+  offset, and one value less for the allocator.
+- **Zeroing before a read.** The optimiser zeroes a temporary it keeps in a process frame (`Zero`), and an `Alloc`
+  zeroes, also where a `SigRead` into it comes next and writes every byte: every way of a read (the word read, the codes,
+  the planes, the interpreter's `read_into`) writes its whole value, a logic one as 32-byte plane blocks with the bits
+  past its length zero, any other with at least a byte per element. `read_covers` drops the zeroing for at most 32 bytes
+  when the read's length is known and at least that many elements, or the facts say a logic signal (only those have
+  codes or planes). Without facts and with a shorter length the element kind is unknown and the zeroing stays.
+- **Measured** (bench builds, a temporary switch on one binary, two warm worlds per side, core claimed): Microwatt
+  `--tier=auto` 1.4 and 1.8 percent fewer cycles in two series (A/A between worlds 0.6 and 1.4 percent), 0.4 percent
+  fewer instructions, 5 percent fewer L2 code misses; forced compiled 1.6 percent fewer cycles (A/A 0.2 percent); its
+  big processes 5 to 8 percent smaller. GRLIB and NEORV32 level in cycles (inside their A/A), 3.5 percent fewer L2 code
+  misses. Output identical.
+- **Test.** `crates/yavs/tests/clift_read_covers.rs`: short reads after wide temporaries full of metavalues; a read
+  that wrote three of its four planes fails it only with the zeroing dropped.
+- **Who decided.** Agent, under the orchestrator's go for the IPC hunt (2026-12-07).

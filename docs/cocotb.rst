@@ -2,67 +2,42 @@ Using yavs from cocotb
 ======================
 
 `cocotb <https://www.cocotb.org>`_ writes testbenches in Python. It talks to the simulator over VHPI (:doc:`vhpi`), so
-yavs can run them for VHDL designs. This page says what works, what you need today and how to run a cocotb test
-with a makefile or with cocotb's Python runner.
+yavs can run them for VHDL designs. cocotb does not list yavs as a built-in simulator, so yavs ships as a cocotb
+extension, the package `cocotbext-yavs <https://pypi.org/project/cocotbext-yavs/>`_. This page says how to install it,
+what works and how to run a cocotb test with a makefile or with cocotb's Python runner.
 
 .. contents:: On this page
    :local:
 
-Status
-------
-
-* cocotb's own regression (its test cases, examples and pytest plugin tests) passes on yavs on Linux. On Windows the jobs
-  that need no ``make`` run, and pass: the ones that use the Python runner. CI runs the regression every night.
-* cocotb does not list yavs as a built-in simulator, so ``SIM=yavs`` does not work with a plain ``pip install cocotb``.
-  You add three small pieces yourself, as below. They are kept in ``tools/cocotb`` of the yavs source tree. A package
-  that makes this simpler is planned.
-* VHDL only: cocotb with Verilog or mixed-language sources does not run on yavs.
-* The recipe below is for cocotb 2.1.0 and yavs 0.22.1 or later, and was run on Linux. It does not cover the pytest
-  plugin of cocotb.
-
-What to set up
---------------
-
-Besides yavs on ``PATH`` (:ref:`installation`), cocotb needs:
-
-#. cocotb itself, from pip.
-#. cocotb's VHPI library for yavs, ``libcocotbvhpi_yavs``. It is cocotb's own VHPI source, compiled with a C++ compiler
-   without any simulator-specific define, as the wheel has none for yavs. The source is not in the wheel, so take it
-   from the matching tag of the cocotb repository, which must be the version you installed.
-#. The yavs makefile ``Makefile.yavs`` (for the makefile flow), or ``yavs_runner.py`` (for the Python runner).
-
-On Linux, in a new directory (``uv venv`` and ``uv pip`` can be ``python3 -m venv`` and ``pip``):
+Install
+-------
 
 .. code-block:: bash
 
-    uv venv venv && . venv/bin/activate
-    uv pip install cocotb==2.1.0
-    git clone --depth 1 --branch v2.1.0 https://github.com/cocotb/cocotb cocotb-src
+    pip install cocotbext-yavs
 
-    c++ -std=c++11 -O2 -shared -fPIC -DCOCOTBVHPI_EXPORTS -D__STDC_FORMAT_MACROS \
-        -D_GLIBCXX_USE_CXX11_ABI=0 -I"$(cocotb-config --share)/include" -Icocotb-src/src/cocotb \
-        cocotb-src/src/cocotb/share/lib/gpi/vhpi/*.cpp \
-        -o "$(cocotb-config --lib-dir)/libcocotbvhpi_yavs.so" \
-        -L"$(cocotb-config --lib-dir)" -lgpi -Wl,-rpath,'$ORIGIN'
+The package pins ``cocotb==2.1.0`` and carries its own VHPI library, built from cocotb's VHPI sources for that
+release, so there is nothing to compile. You also need yavs 0.22.1 or later on ``PATH`` (:ref:`installation`), or
+``YAVS_BIN`` set to the executable. The package is developed in `its own repository
+<https://github.com/ru551n/cocotbext-yavs>`_.
 
-    raw=https://raw.githubusercontent.com/ru551n/yavs/main/tools/cocotb
-    curl -fsSLo "$(cocotb-config --makefiles)/simulators/Makefile.yavs" $raw/Makefile.yavs
-    curl -fsSLO $raw/yavs_runner.py
+What works and what does not
+----------------------------
 
-``-D_GLIBCXX_USE_CXX11_ABI=0`` matches the Linux wheel of cocotb, which uses the old ``libstdc++`` string ABI. Keep
-the venv active for what follows. If ``yavs`` is not on ``PATH``, set ``YAVS_BIN`` to the executable.
-
-``python3 tools/cocotb/run.py --setup-only --dir DIR``, run from a yavs source tree, does the same into a
-venv of its own (it needs ``uv`` and ``git``). It is also how CI sets up the regression, on Windows too: there it builds
-the library with MSVC against import libraries it makes itself. There is no step-by-step recipe for Windows yet. Two
-things matter there: the executable must keep the name ``yavs.exe``, because the library binds to it by that name,
-and the build needs the MSVC tools on ``PATH``.
+* cocotb's own regression (its test cases, examples and pytest plugin tests) passes on yavs. CI runs it every night.
+* The wheels are for Linux (x86_64, aarch64) and Windows (x86_64). On other platforms there is no wheel and no VHPI
+  library: the source package installs, but running a test stops with an error that says so.
+* Windows has no ``make``, so only the Python runner applies there.
+* VHDL only: cocotb with Verilog or mixed-language sources does not run on yavs.
+* cocotb's pytest plugin cannot select yavs: ``--cocotb-simulator`` does not know it. Use the Python runner from a
+  pytest test instead.
+* ``make help`` is not supported by the makefile flow.
 
 An example
 ----------
 
-A counter and a test that resets it, lets it count five clock edges and checks the count. Put the three files in one
-directory, ``counter.vhd``:
+A counter and a test that resets it, lets it count five clock edges and checks the count. Put the files of this page in one
+directory, starting with ``counter.vhd``:
 
 .. code-block:: vhdl
 
@@ -113,20 +88,21 @@ With the makefile
 
 .. code-block:: make
 
-    SIM = yavs
     TOPLEVEL_LANG = vhdl
     TOPLEVEL = counter
     COCOTB_TEST_MODULES = test_counter
-    VHDL_SOURCES = $(PWD)/counter.vhd
+    VHDL_SOURCES = $(CURDIR)/counter.vhd
 
-    include $(shell cocotb-config --makefiles)/Makefile.sim
+    include $(shell python -m cocotbext.yavs --makefile)
 
 .. code-block:: bash
 
     make
 
-The makefile runs ``yavs analyze`` (VHDL-2008) into ``sim_build``, then ``yavs run`` with the VHPI library. The run
-ends with cocotb's summary, and ``make`` fails when a test does:
+Include this file where you would include cocotb's ``Makefile.sim``, and do not set ``SIM``: cocotb picks its simulator
+makefile from its own install directory, which a separate package cannot add to. The makefile runs ``yavs analyze``
+(VHDL-2008) into ``sim_build``, then ``yavs run`` with the VHPI library. The run ends with cocotb's summary, and
+``make`` fails when a test does:
 
 .. code-block:: text
 
@@ -136,53 +112,58 @@ ends with cocotb's summary, and ``make`` fails when a test does:
 Two warnings ``VHPI: Other iterator types not implemented yet`` come first: they are cocotb's VHPI layer, which has no
 drivers or loads iterators, and are not a problem of the run.
 
-Options of ``yavs run`` go in ``SIM_ARGS`` (``make SIM_ARGS=--threads=2``), and ``yavs analyze`` takes ``COMPILE_ARGS``.
-Several VHDL libraries work as in any cocotb makefile, with ``VHDL_SOURCES_<lib>`` and ``VHDL_LIB_ORDER``.
+The variables are those of cocotb's makefiles: ``VHDL_SOURCES``, ``VHDL_SOURCES_<lib>`` with ``VHDL_LIB_ORDER`` for
+several VHDL libraries, ``TOPLEVEL_LIBRARY``, ``COMPILE_ARGS`` (options of ``yavs analyze``), ``SIM_ARGS`` and
+``SIM_CMD_PREFIX``. In ``SIM_ARGS``, ``-g...`` goes to elaboration and the rest to ``yavs run``
+(``make SIM_ARGS=--threads=2``).
 
 With the Python runner
 ~~~~~~~~~~~~~~~~~~~~~~
 
-``run_test.py``, next to ``yavs_runner.py``:
+``run_test.py``, next to the two files above:
 
 .. code-block:: python
 
     from pathlib import Path
 
-    from cocotb_tools import runner
-    from yavs_runner import Yavs
-
-    runner.SUPPORTED_RUNNERS["yavs"] = Yavs  # cocotb has no built-in yavs runner
+    from cocotbext.yavs import Yavs
 
     here = Path(__file__).parent
-    r = runner.get_runner("yavs")
-    r.build(sources=[here / "counter.vhd"], hdl_toplevel="counter", build_dir=here / "sim_build_py")
-    r.test(hdl_toplevel="counter", test_module="test_counter")
+    runner = Yavs()
+    runner.build(sources=[here / "counter.vhd"], hdl_toplevel="counter", build_dir=here / "sim_build_py")
+    runner.test(hdl_toplevel="counter", test_module="test_counter", build_dir=here / "sim_build_py")
 
 .. code-block:: bash
 
     python run_test.py
 
-It prints the same summary. ``build`` runs ``yavs analyze`` and ``test`` runs ``yavs run``. Extra ``yavs run``
-options go in ``test_args=[...]`` of ``test``, and ``waves=True`` writes ``<toplevel>.fst`` to the build directory.
+It prints the same summary. ``build`` runs ``yavs analyze`` and ``test`` runs ``yavs run``. ``parameters={...}`` become
+``-g`` generics, ``test_args=[...]`` go to ``yavs run`` and ``waves=True`` writes ``<toplevel>.fst`` to the build
+directory. Several ``build`` calls into one build directory work: every library already there is mapped. After
+``import cocotbext.yavs``, ``cocotb_tools.runner.get_runner("yavs")`` returns the same runner.
+
+``python -m cocotbext.yavs --vhpi-lib`` prints the path of the VHPI library, for a ``yavs run`` line of your own.
 
 What yavs gets from cocotb
 --------------------------
 
 Both flows build the same command lines, so three options of ``yavs`` matter to a cocotb run:
 
-* ``--vhpi=LIB``: loads ``libcocotbvhpi_yavs``, which starts cocotb. Without it the design runs and no Python does
+* ``--vhpi=LIB``: loads the VHPI library of the package, which starts cocotb. Without it the design runs and no Python does
   (:doc:`vhpi`).
 * ``--resolution``: the smallest time step. The makefile passes cocotb's ``COCOTB_HDL_TIMEPRECISION`` (``1ps`` unless you
   change it, for example ``make COCOTB_HDL_TIMEPRECISION=1ns``); the runner passes the precision of ``timescale=`` when
-  you give one and otherwise leaves yavs at ``fs``. Set it as fine as the delays of your design need.
+  you give one (``timescale=("1ns", "1ps")`` gives ``ps``) and otherwise leaves yavs at ``fs``. Set it as fine as the
+  delays of your design need.
 * ``--map=NAME:PATH``: makes the libraries analysed earlier visible to the one being analysed or run. Both flows add
   one for every library in the build directory, so a design split over several libraries needs nothing else.
 
-Waveforms work as in any run: ``make SIM_ARGS=--wave=counter.fst`` (:doc:`waveforms`).
+Waveforms work as in any run: ``make SIM_ARGS=--wave=counter.fst``, or ``waves=True`` in the runner (:doc:`waveforms`).
 
 See also
 --------
 
+* `cocotbext-yavs <https://github.com/ru551n/cocotbext-yavs>`_: the package, its source and its tests.
 * :doc:`vhpi`: what yavs implements of VHPI, which is what cocotb uses.
 * :doc:`cli-reference`: ``--vhpi``, ``--resolution``, ``--map``, ``--wave``.
 * :doc:`troubleshooting`: common problems and what to do.

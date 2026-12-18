@@ -18528,6 +18528,6 @@ none: a direct call the buffer lost is redirected at decode.
 - **Decision.** The README and the user guide name cocotb, and `docs/cocotb.rst` shows how to run cocotb testbenches
   on yavs. Other simulators and other projects stay unnamed in user documents; the verification libraries and
   frameworks OSVVM, UVVM, VUnit and cocotb are named.
-- **Why.** Support is being added to cocotb itself, and its users look for it by name. This replaces the 2026-10-28
+- **Why.** cocotb does not add yavs to itself (it accepts no new simulators), so its users look for it by name here. This replaces the 2026-10-28
   ruling that the site never names cocotb.
 - **Who decided.** User, 2026-12-18.

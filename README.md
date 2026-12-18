@@ -58,7 +58,7 @@ Both install for your user only, without administrator rights, and check the dow
 ## Test frameworks
 
 - [VUnit](https://yavs.readthedocs.io/en/latest/vunit.html): through the `vunit-yavs` package; it needs yavs 0.22.1 or later.
-- [cocotb](https://yavs.readthedocs.io/en/latest/cocotb.html): Python testbenches over VHPI. cocotb's own regression passes on yavs; support is being added to cocotb itself, and the page shows how to use it today.
+- [cocotb](https://yavs.readthedocs.io/en/latest/cocotb.html): Python testbenches over VHPI. cocotb's own regression passes on yavs, and the page shows how to use it.
 - [OSVVM](https://yavs.readthedocs.io/en/latest/libraries.html): analyzed from its sources, under VHDL-2008 and VHDL-2019.
 - [UVVM](https://yavs.readthedocs.io/en/latest/libraries.html): analyzed from its sources; its testbenches that run pass, and a few are skipped (sources absent from the checkout, or over the time limit).
 

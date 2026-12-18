@@ -13,9 +13,9 @@ Status
 
 * cocotb's own regression (its test cases, examples and pytest plugin tests) passes on yavs on Linux. On Windows the jobs
   that need no ``make`` run, and pass: the ones that use the Python runner. CI runs the regression every night.
-* Support is being added to cocotb itself, so that ``SIM=yavs`` works with a plain ``pip install cocotb``. Until a
-  cocotb release has it, you add three small pieces yourself, as below. They are the same files cocotb would
-  ship, kept in ``tools/cocotb`` of the yavs source tree.
+* cocotb does not list yavs as a built-in simulator, so ``SIM=yavs`` does not work with a plain ``pip install cocotb``.
+  You add three small pieces yourself, as below. They are kept in ``tools/cocotb`` of the yavs source tree. A package
+  that makes this simpler is planned.
 * VHDL only: cocotb with Verilog or mixed-language sources does not run on yavs.
 * The recipe below is for cocotb 2.1.0 and yavs 0.22.1 or later, and was run on Linux. It does not cover the pytest
   plugin of cocotb.
@@ -151,7 +151,7 @@ With the Python runner
     from cocotb_tools import runner
     from yavs_runner import Yavs
 
-    runner.SUPPORTED_RUNNERS["yavs"] = Yavs  # until cocotb lists yavs itself
+    runner.SUPPORTED_RUNNERS["yavs"] = Yavs  # cocotb has no built-in yavs runner
 
     here = Path(__file__).parent
     r = runner.get_runner("yavs")

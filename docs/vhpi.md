@@ -5,7 +5,8 @@ simulation, read and write signals, and react to simulation events. yavs impleme
 written in C, C++ or Rust can inspect the design hierarchy, read and drive values, register
 callbacks and supply foreign models. Most of the standard is there; the table below says what is missing, and the
 open work is listed in the epic [#143](https://github.com/ru551n/yavs/issues/143) (the issues #978, #979 and, for save and restart, #832 were folded into it on 2026-11-02).
-For calling a plain C function from VHDL without a plugin, see "Calling C from VHDL" below.
+For calling a plain C function from VHDL without a plugin, see "Calling C from VHDL" below. cocotb, the Python
+testbench framework, is a VHPI plugin too: [Using yavs from cocotb](cocotb.rst).
 
 ```{contents} On this page
 :local:
@@ -217,5 +218,6 @@ The per-area audit of the standard with the open issues, and call-by-call behavi
 
 ## See also
 
+- [Using yavs from cocotb](cocotb.rst): Python testbenches over VHPI.
 - [Command-line reference](cli-reference.rst): `--vhpi` and `--load`.
 - [Error codes](error-codes.rst): `E0901`, `W0903` and the others.

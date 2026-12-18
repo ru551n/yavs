@@ -191,7 +191,8 @@ ownership, commit identity, shared-host limits) do not apply to them.
     (test runners, simulators, libraries, frameworks), and the same holds for every document in the
     repository (developer docs, `AGENTS.md` files, `docs/STATUS.md`, tool and test docs), except licence notes
     (user, 2026-10-18, widened the same day) and `docs/design/simulator-discrepancies.md`, which names the
-    open source simulators NVC and GHDL (not the proprietary ones, which stay `sim3`, `sim4`; maintainer, 2026-10-31). Never write `release_notes/<version>.md` by hand
+    open source simulators NVC and GHDL (not the proprietary ones, which stay `sim3`, `sim4`; maintainer, 2026-10-31). The verification libraries
+    and frameworks OSVVM, UVVM, VUnit and cocotb may be named in user documents (cocotb: user, 2026-12-18). Never write `release_notes/<version>.md` by hand
     outside a release. The user documentation (Sphinx, `docs/conf.py`, `docs/*.rst`, published
     on Read the Docs) shows the fragments under "Unreleased"; build it with
     `sphinx-build -W -b html docs docs/_build/html` after `pip install -r docs/requirements.txt`.

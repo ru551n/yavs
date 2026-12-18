@@ -26,7 +26,7 @@ yavs is a VHDL simulator written in Rust, for VHDL-1993, 2008 and 2019.
 - [Coverage](https://yavs.readthedocs.io/en/latest/coverage.html): from statements to condition combinations, with HTML and Cobertura reports and a CI gate.
 - [Cycle mode](https://yavs.readthedocs.io/en/latest/cycle-mode.html), experimental: `yavs run --cycle` runs the clocked and combinational RTL of a design as compiled code once per clock edge, for long runs of synchronous designs; [what it computes with](https://yavs.readthedocs.io/en/latest/two-state.html) and [`--no-asserts`](https://yavs.readthedocs.io/en/latest/running-faster.html#no-asserts) have pages too.
 - [Static analysis](https://yavs.readthedocs.io/en/latest/lint.html): `yavs lint` reports what can be proved wrong before a simulation.
-- [VHPI](https://yavs.readthedocs.io/en/latest/vhpi.html): plugins and C functions called from VHDL.
+- [VHPI](https://yavs.readthedocs.io/en/latest/vhpi.html): plugins, [cocotb](https://yavs.readthedocs.io/en/latest/cocotb.html) testbenches and C functions called from VHDL.
 - [Platforms](https://yavs.readthedocs.io/en/latest/getting-started.html#installation): Linux x86_64, Linux aarch64 and Windows x86_64, one archive with nothing else to install.
 
 ## Quickstart
@@ -58,6 +58,7 @@ Both install for your user only, without administrator rights, and check the dow
 ## Test frameworks
 
 - [VUnit](https://yavs.readthedocs.io/en/latest/vunit.html): through the `vunit-yavs` package; it needs yavs 0.22.1 or later.
+- [cocotb](https://yavs.readthedocs.io/en/latest/cocotb.html): Python testbenches over VHPI. cocotb's own regression passes on yavs; support is being added to cocotb itself, and the page shows how to use it today.
 - [OSVVM](https://yavs.readthedocs.io/en/latest/libraries.html): analyzed from its sources, under VHDL-2008 and VHDL-2019.
 - [UVVM](https://yavs.readthedocs.io/en/latest/libraries.html): analyzed from its sources; its testbenches that run pass, and a few are skipped (sources absent from the checkout, or over the time limit).
 

@@ -52,7 +52,7 @@ What you get:
   unchanged (:doc:`libraries`). The ``vunit-yavs`` package adds debugging, coverage and sharing CPU cores to a VUnit run script (:doc:`vunit`).
 * Clear diagnostics with stable codes, VHDL call stacks and a "did you mean" for a misspelled name; nothing runs after a failed
   step (:doc:`troubleshooting`).
-* :doc:`VHPI plugins <vhpi>` and calls to C functions from VHDL.
+* :doc:`VHPI plugins <vhpi>` and calls to C functions from VHDL, and :doc:`cocotb <cocotb>` testbenches in Python.
 * Fast start-up and a compiled tier that compiles the hot code while the simulation runs, with
   identical output on every tier (:doc:`running-faster`, :doc:`threads`).
 * Linux x86_64, Linux aarch64 and Windows x86_64.
@@ -61,7 +61,7 @@ Where to start:
 
 * New to yavs: :doc:`getting-started`, then :doc:`project-walkthrough`.
 * Coming from another simulator: :doc:`migrating`.
-* Using VUnit: :doc:`vunit`.
+* Using VUnit: :doc:`vunit`. Using cocotb: :doc:`cocotb`.
 * A failing test to debug: :doc:`debugger-tutorial`.
 * Looking something up: :doc:`cli-reference`, :doc:`console-reference`, :doc:`error-codes`, :doc:`environment`.
 
@@ -103,6 +103,7 @@ the :doc:`release_notes`.
    libraries
    mixing-standards
    vhpi
+   cocotb
    ci
 
 .. toctree::

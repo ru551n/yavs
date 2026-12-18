@@ -137,7 +137,7 @@ with cargo, git and libclang (`vhpi-sys` generates its bindings with bindgen). T
 
 ## Result of cocotb's own regression
 
-Moved here from `docs/vhpi.md` (cocotb is not named in user documents, user 2026-10-28). Runner:
+Moved here from `docs/vhpi.md` (user documents named cocotb only from 2026-12-18, when `docs/cocotb.rst` was added). Runner:
 `tools/cocotb/run.py` (needs `uv`, network access for the pinned cocotb release and its test
 dependencies, and a C++ compiler; installs into a virtual environment outside the repository).
 

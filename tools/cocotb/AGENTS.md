@@ -43,6 +43,10 @@ change the cocotb regression (#122, epic #143).
 ## 4. Invariants and pitfalls
 
 - Run with `python3 -I`; the tool itself is stdlib only, the venv has cocotb.
+- Setup installs with `uv pip install --link-mode=copy` and appends to two of cocotb's installed files
+  (`cocotb_tools/runner.py`, `_pytest/hdl.py`). With uv's default hardlinks the append would patch uv's
+  shared cache, and every later venv on the host with this cocotb would import a missing `yavs_runner`.
+  `append` refuses a file with more than one link. An old venv made with hardlinks must be deleted.
 - `--out` is wiped at the start of a run; the tool refuses a directory it did not create.
 - cocotb's `test_cases/test_array` releases the handle of a pseudo-region of a two-dimensional array
   that borrows its parent's handle (a cocotb bug): yavs reports `W0903` for the second release.

@@ -72,6 +72,8 @@ def append(f, text):
     mark = "# added by yavs tools/cocotb\n"
     s = f.read_text()
     if mark not in s:
+        if f.stat().st_nlink > 1:  # a hardlink to uv's cache: writing would patch every venv's copy
+            sys.exit(f"error: {f} is hardlinked to uv's cache; delete the venv and rerun (setup installs with --link-mode=copy)")
         f.write_text(s + "\n" + mark + text)
 
 
@@ -107,7 +109,8 @@ def setup(d):
         sys.exit("error: `uv` not found on PATH; it creates the venv (https://docs.astral.sh/uv/)")
     if not (venv / VENV_PYTHON).exists():
         run(["uv", "venv", "-q", "--python", PYTHON, venv])
-    run(["uv", "pip", "install", "-q", "--python", venv / VENV_PYTHON, f"cocotb=={COCOTB}", *TEST_DEPS])
+    # copy, not uv's default hardlinks: setup appends to cocotb's installed files, which would patch uv's shared cache
+    run(["uv", "pip", "install", "-q", "--link-mode=copy", "--python", venv / VENV_PYTHON, f"cocotb=={COCOTB}", *TEST_DEPS])
     if not src.exists():
         run(["git", "clone", "-q", "-c", "core.autocrlf=false", "--depth", "1", "--branch", f"v{COCOTB}", REPO, src])
     head = run(["git", "-C", src, "rev-parse", "HEAD"]).strip()

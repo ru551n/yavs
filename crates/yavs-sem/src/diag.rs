@@ -78,7 +78,7 @@ codes! {
     CHOICE_OVERLAP = "E1327", "Choices overlap or repeat a value.";
     CHOICE_UNCOVERED = "E1328", "Choices do not cover every value of the subtype and there is no `others`.";
     AGG_RECORD_CHOICE = "E1329", "A record aggregate choice must be an element name, not an expression or a range.";
-    CHAR_NOT_IN_TYPE = "E1330", "A character of a string literal is not a literal of the element type.";
+    CHAR_NOT_IN_TYPE = "E1330", "A character of a string literal, or a character literal, is not a literal of the type its context needs (or of any visible type).";
     BITSTRING_DIGITS = "E1331", "Adjusting the length of a bit string literal would drop significant digits (non-zero for unsigned, differing from the sign for signed), or an empty signed bit string cannot be extended.";
     BAD_LITERAL = "E1332", "A literal is malformed in a way the lexer accepts: a digit outside its base, a base outside 2 to 16, a negative exponent in an integer literal, a non-digit in a decimal bit string, or a physical literal with a unit the type does not have.";
     // E1333 is retired (range choices in aggregate targets are accepted, #244); never reuse it.

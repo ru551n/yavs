@@ -343,7 +343,7 @@ Semantic analysis (E1 and W1)
    * - _`E1329`
      - A record aggregate choice must be an element name, not an expression or a range.
    * - _`E1330`
-     - A character of a string literal is not a literal of the element type.
+     - A character of a string literal, or a character literal, is not a literal of the type its context needs (or of any visible type).
    * - _`E1331`
      - Adjusting the length of a bit string literal would drop significant digits (non-zero for unsigned, differing from the sign for signed), or an empty signed bit string cannot be extended.
    * - _`E1332`

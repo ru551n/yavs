@@ -325,13 +325,23 @@ fn enum_pos(db: &Db, ty: TypeId, c: char) -> Option<u32> {
         .map(|p| p as u32)
 }
 
+/// `c` for printing: a control character as its code point, so a message stays readable.
+pub(crate) fn shown_char(c: char) -> String {
+    if c.is_control() {
+        c.escape_unicode().to_string()
+    } else {
+        c.to_string()
+    }
+}
+
 fn bad_char(db: &mut Db, span: Span, c: char, ty: TypeId) -> Reported {
     let name = type_name(db, ty);
+    let shown = shown_char(c);
     let mut d = Diagnostic::error(
         diag::CHAR_NOT_IN_TYPE,
-        format!("character '{c}' is not a literal of type `{name}`"),
+        format!("character '{shown}' is not a literal of type `{name}`"),
     )
-    .with_primary(span, format!("'{c}' is not in `{name}`"))
+    .with_primary(span, format!("'{shown}' is not in `{name}`"))
     .with_note(
         "LRM 5.2.2.1, 9.3.2: a character literal is an enumeration literal of a type that lists it",
     );

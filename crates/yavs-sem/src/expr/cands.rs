@@ -283,6 +283,8 @@ impl Db {
             Visible::Overloads(ds) => {
                 CandSet::Types(ds.iter().filter_map(|&d| self.value_interp(d, 0)).collect())
             }
+            // No visible type lists the character: no interpretation, reported by the resolver.
+            Visible::None => CandSet::Types(Default::default()),
             _ => self.poison_cands(),
         }
     }

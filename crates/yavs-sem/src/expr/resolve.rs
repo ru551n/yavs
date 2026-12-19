@@ -1367,6 +1367,26 @@ impl Db {
         {
             return;
         }
+        // A character literal that no visible enumeration type lists (15.6).
+        if let K::Literal(ast::Literal {
+            kind: ast::LiteralKind::Char(c),
+            ..
+        }) = &e.kind
+            && is.is_empty()
+        {
+            let shown = crate::expr::literal::shown_char(*c);
+            self.report(
+                Diagnostic::error(
+                    diag::CHAR_NOT_IN_TYPE,
+                    format!("character '{shown}' is not a literal of any visible type"),
+                )
+                .with_primary(e.span, "no enumeration type lists this character")
+                .with_note(
+                    "LRM 5.2.2.1, 9.3.2: a character literal is an enumeration literal of a type that lists it",
+                ),
+            );
+            return;
+        }
         // Names: missing declarations and unsupported forms first.
         if let K::Name(n) = &e.kind {
             let base = match &n.kind {

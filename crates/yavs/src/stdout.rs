@@ -111,6 +111,22 @@ pub fn write(bytes: &[u8]) {
     }
 }
 
+/// Write what `f` appends to standard output, as [`write`] does, without a buffer of its own
+/// while output is collected.
+pub fn write_with(f: impl FnOnce(&mut Vec<u8>)) {
+    if ON.load(Ordering::Relaxed) {
+        let mut b = buf();
+        f(&mut b);
+        if b.len() >= BLOCK {
+            drain(&mut b);
+        }
+    } else {
+        let mut v = Vec::new();
+        f(&mut v);
+        put(&v);
+    }
+}
+
 /// Write out what is collected. Call before writing to standard output or error directly.
 pub fn flush() {
     if ON.load(Ordering::Relaxed) {

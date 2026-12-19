@@ -3463,11 +3463,11 @@ impl yavs_kernel::Observer for Printer {
     }
 
     fn report(&mut self, hook: &mut yavs_kernel::Hook<'_>, r: &yavs_kernel::Report) {
-        let at = match (r.process, &r.context) {
-            (Some(p), _) => format!("Process {}", hook.process_name(p).unwrap_or("?")),
-            (None, c) => format!("Function {}", c.as_deref().unwrap_or("?")),
+        let (kind, name) = match (r.process, &r.context) {
+            (Some(p), _) => ("Process", hook.process_name(p).unwrap_or("?")),
+            (None, c) => ("Function", c.as_deref().unwrap_or("?")),
         };
-        print_report(hook.now(), hook.delta(), r.severity, &r.message, &at);
+        print_report(hook.now(), hook.delta(), r.severity, &r.message, kind, name);
     }
 
     fn output(&mut self, _: &mut yavs_kernel::Hook<'_>, _: yavs_kernel::ProcId, bytes: &[u8]) {
@@ -3489,7 +3489,7 @@ impl yavs_kernel::LiveSink for Printer {
         severity: yavs_kernel::Severity,
         message: &str,
     ) {
-        print_report(now, delta, severity, message, &format!("Process {process}"));
+        print_report(now, delta, severity, message, "Process", process);
     }
 
     fn output(&self, bytes: &[u8]) {
@@ -3502,7 +3502,8 @@ fn print_report(
     delta: u32,
     severity: yavs_kernel::Severity,
     message: &str,
-    at: &str,
+    kind: &str,
+    name: &str,
 ) {
     let sev = match severity {
         yavs_kernel::Severity::Note => "Note",
@@ -3510,8 +3511,15 @@ fn print_report(
         yavs_kernel::Severity::Error => "Error",
         yavs_kernel::Severity::Failure => "Failure",
     };
-    let text = format!("** {sev}: {}fs+{delta}: {message}\n    {at}\n", now.as_fs());
-    crate::stdout::write(text.as_bytes());
+    // Formatted straight into the output buffer: a run with many warnings spent more on the
+    // intermediate strings than on the text.
+    crate::stdout::write_with(|b| {
+        let _ = writeln!(
+            b,
+            "** {sev}: {}fs+{delta}: {message}\n    {kind} {name}",
+            now.as_fs()
+        );
+    });
 }
 
 /// The default `--cov-test`: the enabled test cases of a `runner_cfg` generic (its

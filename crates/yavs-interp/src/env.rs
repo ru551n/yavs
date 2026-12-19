@@ -513,6 +513,11 @@ impl Asserts {
 
     /// Run `f` on the state as `ctx`'s process sees it, then log `op` for it.
     fn with<T>(&self, ctx: &Ctx<'_>, op: Option<Op>, f: impl FnOnce(&AssertState) -> T) -> T {
+        self.with_op(ctx, |st| (f(st), op))
+    }
+
+    /// `with`, where `f` also decides the op to log.
+    fn with_op<T>(&self, ctx: &Ctx<'_>, f: impl FnOnce(&AssertState) -> (T, Option<Op>)) -> T {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = (ctx.now(), ctx.delta());
         if g.cycle != Some(now) {
@@ -523,11 +528,16 @@ impl Asserts {
             g.cycle = Some(now);
         }
         let pid = ctx.process().0;
-        let mut st = g.base.clone();
-        for o in g.logs.get(&pid).into_iter().flatten() {
-            st.apply(o.clone());
-        }
-        let r = f(&st);
+        let (r, op) = match g.logs.get(&pid) {
+            Some(log) if !log.is_empty() => {
+                let mut st = g.base.clone();
+                for o in log {
+                    st.apply(o.clone());
+                }
+                f(&st)
+            }
+            _ => f(&g.base),
+        };
         if let Some(op) = op {
             let log = g.logs.entry(pid).or_default();
             // Counts commute with each other: fold into the trailing run of counts.
@@ -619,13 +629,15 @@ impl Asserts {
     /// severity is disabled (not shown, not counted), else the text to show (`text`
     /// through the severity's `SetVhdlAssertFormat` format).
     pub(crate) fn report(&self, ctx: &Ctx<'_>, s: Severity, text: String) -> Option<String> {
-        let (on, fmt) = self.with(ctx, None, |st| {
-            (st.enabled[s as usize], st.formats[s as usize].clone())
+        // One look at the state: the count is logged only for an enabled severity.
+        let (on, fmt) = self.with_op(ctx, |st| {
+            let on = st.enabled[s as usize];
+            let fmt = st.formats[s as usize].clone();
+            ((on, fmt), on.then_some(Op::Count(s, 1)))
         });
         if !on {
             return None;
         }
-        self.with(ctx, Some(Op::Count(s, 1)), |_| ());
         Some(match fmt {
             Some(f) => {
                 let instances = self

@@ -12728,6 +12728,40 @@ A concurrent `c(i) <= not c(i-1);` was an interpreted process of 74 IR instructi
 - **Tests**: elab `expression_trees_run_in_the_kernel` (which statements of the corpus file are programs, gates, muxes or still processes; reports with time and delta against the interpreted statements over 729 value tuples), corpus `sigassign/prog_exprs` against sim1 (all nine values for the scalars, trees of two to four operators, relations and tests inside trees, compound conditions, constants, three- and four-arm chains with a delay per arm and `transport`, wide vectors, slices, elements, records, BIT, BOOLEAN, enumeration and integer tests, a resolved target with two programs, an in port; the near shapes that stay processes) at 1 and 4 threads on `interp`, `auto`, `llvm` and the heat-1 `auto` variant; the older `mux_gates` and `logic_gates` pass unchanged (their three-arm and compound `n*` statements are programs now); perf case `prog_bus` (ops 7606 interpreted, 2837 now).
 - **The reference simulator (rule 22).** As for #779 and #786: its concurrent statements are small compiled functions; the idea taken is a fixed kernel process chosen at elaboration, here a post-order program of a handful of node kinds rather than a process per shape. Nothing was copied.
 
+## Kernel program tables: a program of one logic element is a table lookup (yavs-kernel, 2026-12-07)
+
+A census of the kernel's own processes (a temporary counter per process and shape) found that most `ProgProcess` runs are one `std_ulogic`
+target from a tree of scalar operators and tests: `'1' when <tree> else '0'`, `b and not a`, an enumeration test, a decode against a literal.
+On the dual-core neorv32 testbench (1000 us) there were 4.78 M program runs (1154 processes), 1.25 M mux and 0.34 M gate runs; the
+node-by-node walk cost about 1000 instructions a program run (`step` per node with its call and dispatch, the arms loop), measured
+exactly with `tools/stepcount`.
+
+- **Decision: such a program is folded into a table when it is built** (`Table::of`): its inputs are the signal elements it reads (as
+  codes), its `Bytes` tests (tested in place at the run) and its relations of vectors (still run as nodes first, with the vector nodes
+  under them, `pre`). Each input's codes are split into the classes its uses tell apart: a gate operand by the gate's whole row and
+  column, a code set by its bit, a condition or an assigned value by the code itself; `std_ulogic` operands of `and`/`or`/`xor`/`not`
+  fall into four classes (U, X Z W -, 0 L, 1 H), so six of them still fit. The entry at the sum of the weighted classes is the code
+  assigned and the arm that assigns it (its delay; `NO_ARM` when no arm holds), computed at build by the same `Gate::code` and code-set
+  formula the nodes use. At most `TABLE_MAX` (4096) entries, else the program runs node by node as before; vector targets and several
+  parts always do. Built per process, not shared: the tables of a program are a few dozen bytes for most shapes.
+- *Semantics*: unchanged. Every node reads current values and literals only (no history, no time, no call), so reading every input of
+  every arm is the same as trying the arms in order; the wait, the assignment entry (`assign_code`), the arm's delay and the statement's
+  mode are those of the node walk. `YAVS_PROG_TABLE=off` runs the nodes, `check` (and every debug build) holds each entry against the
+  nodes and fails with an internal error; difftest's `yavs-clift-check` runs with it.
+- *Also*: one plane block of a relation (up to 64 elements) is compared as a fixed 32 bytes (`blocks_eq`), not with a library call,
+  in programs, gates and muxes.
+- **Coverage** (census, runs): neorv32 dual-core 88 percent of program runs, a larger system with the same CPU 81, GRLIB LEON3 92 (most of it
+  `a after d when CONSTANT else b`), Microwatt 65; the rest are vector targets and programs of more input classes than the limit.
+- **Measured** (bench builds, same binary with the tables off and on, `--tier=clift` for exact instruction counts): neorv32 dual-core
+  1000 us 51.40 G to 50.29 G instructions (-2.2 percent; `--tier=auto` -2.1 to -2.4), cycles -2.7 percent over 6 pinned rounds but
+  inside the per-round spread (0.93 to 1.05). Against main (2026-12-19, bench builds, 4 to 6 rotated rounds with an A/A pair
+  of the main binary, medians): neorv32 instructions -1.8 percent (`clift`) and -2.0 (`auto`), cycles inside the A/A band;
+  under `--cycle` and `--cycle --two-state` -0.1 to -0.3 (most programs are in the region there); the larger system with the same CPU
+  -0.2 (`clift`), Microwatt and GRLIB level (-0.1 to -0.6); no cycle ratio outside its A/A band in any design, mode or tier. Per program run on neorv32: about 1000 to about 780 instructions (`step`
+  460 to 258, `run` 404 to 216), the rest is the vector nodes, the assignment and the vector-target programs.
+- **Not done**: Cranelift code for programs (cannot beat a lookup on the scalar ones; the vector-target rest is under 1 percent of
+  neorv32), tables for vector targets, a shared table store.
+
 ## Conformance report: generated, CI-regenerated where possible, dated records otherwise (tools/conformance, #780, 2026-10-26)
 
 - `docs/conformance.md` and `docs/conformance.json` are generated by `tools/conformance/run.py` from the existing harnesses; the README's "Correctness evidence" section links to it. Reason: other people should be able to check the evidence, not take our word for it. Decided: user, 2026-10-26.

@@ -1,0 +1,1 @@
+Concurrent assignments of one `std_ulogic`, `bit` or `boolean` target computed from logical operators, comparisons and conditions run faster: the simulator looks their result up in a table built at elaboration instead of evaluating each operator.

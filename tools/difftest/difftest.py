@@ -77,8 +77,9 @@ YAVS_CLIFT_AUTO = YAVS.replace("--threads=", "--tier=clift-auto --threads=")
 # Cranelift with a copy of every process that can have one from its third activation, every skip of
 # a drive in generated code held against the kernel's full test: what `gate_checked` counts. The
 # other templates reach that compare on hardly any test of the corpus, whose runs are short. Every wake
-# done when a value is finished is checked against a scan of the signal's waiters (`YAVS_WAKE_CHECK`).
-YAVS_CLIFT_CHECK = "export YAVS_SPEC_ALL=1 YAVS_SPEC_AFTER=2 YAVS_INLCMP=check YAVS_IMAGE_AFTER=1 YAVS_IMAGE_CHECK=1 YAVS_CLIFT_HOLD_CHECK=1 YAVS_WAKE_CHECK=1; " + YAVS.replace("--threads=", "--tier=clift-auto --tier-heat=1,0,0 --threads=")
+# done when a value is finished is checked against a scan of the signal's waiters (`YAVS_WAKE_CHECK`),
+# every table lookup of a kernel program against its operators (`YAVS_PROG_TABLE`).
+YAVS_CLIFT_CHECK = "export YAVS_SPEC_ALL=1 YAVS_SPEC_AFTER=2 YAVS_INLCMP=check YAVS_IMAGE_AFTER=1 YAVS_IMAGE_CHECK=1 YAVS_CLIFT_HOLD_CHECK=1 YAVS_WAKE_CHECK=1 YAVS_PROG_TABLE=check; " + YAVS.replace("--threads=", "--tier=clift-auto --tier-heat=1,0,0 --threads=")
 # The count rule of `--tier=auto` at its tightest: every function asked for at its first call, a copy of
 # every process that can have one from its second activation, the run waiting for what it asks
 # (`YAVS_AUTO_SYNC`), so the rule's paths run on every test however short.

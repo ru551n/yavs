@@ -536,6 +536,11 @@ Each one turns a fast path off or changes its threshold, to compare a run with a
      - ``on``, ``off``, ``check``
      - ``on``
      - ``run``
+   * - ``YAVS_PROG_TABLE``
+     - ``off`` evaluates every concurrent assignment that runs in the kernel operator by operator instead of looking its result up in the table built at elaboration; ``check`` does both on every run and stops with an internal error when they differ.
+     - ``on``, ``off``, ``check``
+     - ``on``
+     - ``run``
    * - ``YAVS_WAKE_CHECK``
      - ``1``: checks every process woken at the moment a signal's value is finished against a scan of the processes waiting on that signal, and stops with an internal error on a difference.
      - ``1``

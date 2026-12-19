@@ -498,7 +498,11 @@ impl Elaborated {
                 (None, None, Some(g), _) => Box::new(g),
                 (None, None, None, Some(m)) => Box::new(m),
                 (None, None, None, None) => match prog {
-                    Some(g) => Box::new(g),
+                    Some(g) => Box::new(match prog_table() {
+                        ProgTable::On => g,
+                        ProgTable::Off => g.without_table(),
+                        ProgTable::Check => g.checked(),
+                    }),
                     None => make(p, &ds)?,
                 },
             };
@@ -667,4 +671,22 @@ impl Elaborated {
         }
         Ok(sim)
     }
+}
+
+/// `YAVS_PROG_TABLE`: `off` runs every kernel program node by node, `check` holds each run of a
+/// program folded into a table (`yavs_kernel::ProgProcess::has_table`) against its nodes.
+#[derive(Clone, Copy)]
+enum ProgTable {
+    On,
+    Off,
+    Check,
+}
+
+fn prog_table() -> ProgTable {
+    static MODE: std::sync::OnceLock<ProgTable> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("YAVS_PROG_TABLE").as_deref() {
+        Ok("off") => ProgTable::Off,
+        Ok("check") => ProgTable::Check,
+        _ => ProgTable::On,
+    })
 }

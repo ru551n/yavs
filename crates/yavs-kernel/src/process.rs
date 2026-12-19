@@ -277,6 +277,16 @@ impl Src {
     }
 }
 
+/// Plane blocks are equal; one block (up to 64 elements) is compared as a fixed size, with no
+/// call.
+#[inline(always)]
+fn blocks_eq(x: &[u8], y: &[u8]) -> bool {
+    match (<&[u8; 32]>::try_from(x), <&[u8; 32]>::try_from(y)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => x == y,
+    }
+}
+
 /// `assign` of a logic value given as plane blocks: the zero-delay case of up to 64 elements
 /// takes the planes fast path, anything else builds a value. Not `assign_blocks`: a third
 /// caller in this crate stops its inlining into `CopyProcess::run` (+1% instructions on a CPU
@@ -370,7 +380,7 @@ impl Process for GateProcess {
             let x = self.a.blocks(ctx, &mut self.buf)?;
             let y = self.b.blocks(ctx, &mut self.buf2)?;
             if self.gate.rel() {
-                let c = self.gate.rel_code(x == y);
+                let c = self.gate.rel_code(blocks_eq(x, y));
                 ctx.assign_code(self.driver, Some(self.dst), self.delay, c, self.mode)?;
             } else {
                 let (x, y) = (x.as_chunks::<32>().0, y.as_chunks::<32>().0);
@@ -473,7 +483,7 @@ impl Process for MuxProcess {
                     a.code(ctx)? == b.code(ctx)?
                 } else {
                     let [x, y] = &mut self.cbuf;
-                    a.blocks(ctx, x)? == b.blocks(ctx, y)?
+                    blocks_eq(a.blocks(ctx, x)?, b.blocks(ctx, y)?)
                 };
                 (equal != *ne) as usize
             }
@@ -582,6 +592,204 @@ pub struct ProgProcess {
     bufs: Vec<Vec<u8>>,
     /// Where a signal operand is read.
     scratch: [Vec<u8>; 2],
+    /// The program folded into one table, where it can be (`Table::of`).
+    table: Option<Table>,
+    /// `checked`.
+    check: bool,
+}
+
+/// The most entries a [`Table`] has.
+const TABLE_MAX: usize = 4096;
+
+/// The entry of a [`Table`] where no arm is taken.
+const NO_ARM: u8 = 0xff;
+
+/// A program of [`ProgProcess`] with one logic element as target, folded into a table at
+/// build: the entry at the index made of its inputs' codes is the code assigned and the arm
+/// that assigns it (`code | arm << 4`, `NO_ARM`). An input is an element of a signal, or a
+/// node of more than one element, or a `Bytes` test, run first (`pre`); each input's codes go
+/// to the classes its uses tell apart (`TableIn::map`, weighted).
+struct Table {
+    pre: Vec<u32>,
+    ins: Vec<TableIn>,
+    t: Vec<u8>,
+}
+
+struct TableIn {
+    src: TableSrc,
+    /// Per code, its class times the input's weight; `t.len()` for a code that cannot occur.
+    map: [u32; 16],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TableSrc {
+    /// An element of a logic signal.
+    Elem(SignalId, u32),
+    /// The code of a node of `pre`.
+    Node(u32),
+    /// The code of a `Bytes` node, tested here.
+    Bytes(u32),
+}
+
+impl Table {
+    /// The table of a program, or `None` where it is not one logic element of scalar nodes or
+    /// would be larger than `TABLE_MAX`.
+    fn of(nodes: &[ProgNode], arms: &[ProgArm], parts: &[ProgPart]) -> Option<Table> {
+        let [p] = parts else { return None };
+        if !matches!(p.elem, crate::value::Elem::Logic) || p.dst.len != 1 || arms.len() > 15 {
+            return None;
+        }
+        // A node is scalar (a code that its users read) or run before (`pre`).
+        let scalar = |n: &ProgNode| match n.op {
+            ProgOp::Gate(g, ..) => n.len == 1 || g.rel(),
+            ProgOp::Mask(..) | ProgOp::Bytes(..) => true,
+        };
+        let pre: Vec<u32> = (0..nodes.len() as u32)
+            .filter(|&i| nodes[i as usize].len != 1)
+            .collect();
+        // The input a node of a scalar result is, when it is one.
+        let node_in = |j: u32| match nodes[j as usize].op {
+            ProgOp::Bytes(..) => Some(TableSrc::Bytes(j)),
+            _ if pre.contains(&j) => Some(TableSrc::Node(j)),
+            _ => None,
+        };
+        let mut ins: Vec<(TableSrc, Vec<Vec<u8>>)> = Vec::new();
+        // Note a use of input `src`: `key(c)` is what the use makes of code `c`.
+        let mut use_ = |src: TableSrc, key: &dyn Fn(u8) -> Vec<u8>| {
+            let k = match ins.iter().position(|(s, _)| *s == src) {
+                Some(k) => k,
+                None => {
+                    ins.push((src, vec![Vec::new(); 9]));
+                    ins.len() - 1
+                }
+            };
+            for c in 0..9u8 {
+                ins[k].1[c as usize].extend(key(c));
+            }
+        };
+        let elem = |r: &SigRef| TableSrc::Elem(r.signal, r.range.map_or(0, |r| r.offset));
+        // A scalar operand: an input or a node of the program (scalar, earlier), or a value.
+        let ok = |o: &Opnd, i: usize| match o {
+            Opnd::Node(j) => (*j as usize) < i && scalar(&nodes[*j as usize]),
+            Opnd::Src(_) => true,
+        };
+        for (i, n) in nodes.iter().enumerate() {
+            match &n.op {
+                ProgOp::Mask(r, mask) => {
+                    let m = *mask;
+                    use_(elem(r), &|c| vec![(m >> (c & 15)) as u8 & 1]);
+                }
+                ProgOp::Bytes(..) => use_(TableSrc::Bytes(i as u32), &|c| vec![c]),
+                ProgOp::Gate(g, a, b) if n.len == 1 => {
+                    let g = *g;
+                    if !ok(a, i) || !ok(b, i) {
+                        return None;
+                    }
+                    // Both operands: the row and the column of the code in the gate's table.
+                    let key = |c: u8| {
+                        (0..16u8)
+                            .flat_map(|x| [g.code(c, x), g.code(x, c)])
+                            .collect()
+                    };
+                    for o in [a, b] {
+                        match o {
+                            Opnd::Src(Src::Sig(r)) => use_(elem(r), &key),
+                            Opnd::Node(j) => {
+                                if let Some(x) = node_in(*j) {
+                                    use_(x, &key);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ProgOp::Gate(g, ..) if g.rel() => use_(TableSrc::Node(i as u32), &|c| vec![c]),
+                ProgOp::Gate(..) => {}
+            }
+        }
+        for a in arms {
+            let [v] = &a.vals[..] else { return None };
+            for o in a.cond.iter().chain([v]) {
+                if !ok(o, nodes.len()) {
+                    return None;
+                }
+                match o {
+                    Opnd::Src(Src::Sig(r)) => use_(elem(r), &|c| vec![c]),
+                    Opnd::Node(j) => {
+                        if let Some(x) = node_in(*j) {
+                            use_(x, &|c| vec![c]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Classes per input (the codes a node of `pre` can have: 2 and 3), the representative
+        // code of each, and the weights.
+        let mut size = 1usize;
+        let mut reps: Vec<Vec<u8>> = Vec::new();
+        let mut tins = Vec::new();
+        for (src, keys) in &ins {
+            let codes: &[u8] = match src {
+                TableSrc::Elem(..) => &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+                TableSrc::Node(_) | TableSrc::Bytes(_) => &[2, 3],
+            };
+            let mut rep: Vec<u8> = Vec::new();
+            let mut map = [u32::MAX; 16];
+            for &c in codes {
+                let k = match rep
+                    .iter()
+                    .position(|&r| keys[r as usize] == keys[c as usize])
+                {
+                    Some(k) => k,
+                    None => {
+                        rep.push(c);
+                        rep.len() - 1
+                    }
+                };
+                map[c as usize] = (k * size) as u32;
+            }
+            size = size.checked_mul(rep.len()).filter(|&n| n <= TABLE_MAX)?;
+            reps.push(rep);
+            tins.push(TableIn { src: *src, map });
+        }
+        for t in &mut tins {
+            for m in &mut t.map {
+                if *m == u32::MAX {
+                    *m = size as u32;
+                }
+            }
+        }
+        // Every entry: the program run on the representative codes, as `ProgProcess::run` would.
+        let mut t = Vec::with_capacity(size);
+        let mut env = vec![0u8; ins.len()];
+        let mut vals = vec![0u8; nodes.len()];
+        for x in 0..size {
+            let mut rest = x;
+            for (k, rep) in reps.iter().enumerate() {
+                env[k] = rep[rest % rep.len()];
+                rest /= rep.len();
+            }
+            let input = |src: TableSrc| env[tins.iter().position(|t| t.src == src).unwrap()];
+            let val = |o: &Opnd, vals: &[u8]| match o {
+                Opnd::Src(Src::Sig(r)) => input(elem(r)),
+                Opnd::Src(Src::Lit(l)) => l.code,
+                Opnd::Node(j) => node_in(*j).map_or(vals[*j as usize], input),
+            };
+            for (i, n) in nodes.iter().enumerate() {
+                vals[i] = match &n.op {
+                    ProgOp::Mask(r, mask) => 2 + ((*mask >> (input(elem(r)) & 15)) & 1) as u8,
+                    ProgOp::Gate(g, a, b) if n.len == 1 => g.code(val(a, &vals), val(b, &vals)),
+                    _ => 0,
+                };
+            }
+            let e = (arms.iter().enumerate())
+                .find(|(_, a)| a.cond.as_ref().is_none_or(|c| val(c, &vals) == 3))
+                .map_or(NO_ARM, |(ai, a)| val(&a.vals[0], &vals) | (ai as u8) << 4);
+            t.push(e);
+        }
+        Some(Table { pre, ins: tins, t })
+    }
 }
 
 impl ProgProcess {
@@ -624,6 +832,8 @@ impl ProgProcess {
             })
             .collect();
         ProgProcess {
+            table: Table::of(&nodes, &arms, &parts),
+            check: false,
             codes: vec![0; nodes.len()],
             bufs,
             scratch: [vec![0; blocks(wide)], vec![0; blocks(wide)]],
@@ -633,6 +843,85 @@ impl ProgProcess {
             mode,
             waits,
         }
+    }
+
+    /// The program is folded into a table (one logic element as target, scalar nodes).
+    pub fn has_table(&self) -> bool {
+        self.table.is_some()
+    }
+
+    /// The same process with its program run node by node.
+    pub fn without_table(mut self) -> ProgProcess {
+        self.table = None;
+        self
+    }
+
+    /// Each run compares the table's entry with the program run node by node (always in
+    /// debug builds); a difference is an internal error.
+    pub fn checked(mut self) -> ProgProcess {
+        self.check = true;
+        self
+    }
+
+    /// The entry of the table for the inputs now (`None`: no table): the nodes of `pre` run,
+    /// each input's class, one load.
+    #[inline(always)]
+    fn table_entry(&mut self, ctx: &Ctx<'_>) -> Result<Option<u8>, SimError> {
+        let Some(t) = &self.table else {
+            return Ok(None);
+        };
+        for k in 0..t.pre.len() {
+            let i = self.table.as_ref().map_or(0, |t| t.pre[k]);
+            self.step(ctx, i as usize)?;
+        }
+        let Some(t) = &self.table else {
+            return Ok(None);
+        };
+        let mut x = 0usize;
+        for i in &t.ins {
+            let c = match i.src {
+                TableSrc::Elem(s, e) => ctx.elem_code(s, e)?,
+                TableSrc::Node(j) => self.codes[j as usize],
+                TableSrc::Bytes(j) => {
+                    let ProgOp::Bytes(r, bytes, ne) = &self.nodes[j as usize].op else {
+                        return Err(ctx.error(ErrorKind::Internal(
+                            "a table input that is not a byte test (this is a bug in yavs)".into(),
+                        )));
+                    };
+                    let e = r.range.map_or(0, |r| r.offset);
+                    let Some(b) = ctx.elem_bytes(r.signal, e) else {
+                        return Err(ctx.error(ErrorKind::BadRef(format!("signal {}", r.signal.0))));
+                    };
+                    2 + ((b == &bytes[..]) != *ne) as u8
+                }
+            };
+            x += i.map[c as usize & 15] as usize;
+        }
+        Ok(Some(t.t[x]))
+    }
+
+    /// The entry the table should give, from the nodes as `run` steps them without a table.
+    #[cold]
+    fn stepped_entry(&mut self, ctx: &Ctx<'_>) -> Result<u8, SimError> {
+        for ai in 0..self.arms.len() {
+            let (cn, vn) = (
+                self.arms[ai].cond_nodes.clone(),
+                self.arms[ai].val_nodes.clone(),
+            );
+            for i in cn {
+                self.step(ctx, i as usize)?;
+            }
+            if let Some(c) = &self.arms[ai].cond
+                && self.code(ctx, c)? != 3
+            {
+                continue;
+            }
+            for i in vn {
+                self.step(ctx, i as usize)?;
+            }
+            return Ok(self.code(ctx, &self.arms[ai].vals[0])? | (ai as u8) << 4);
+        }
+        Ok(NO_ARM)
     }
 
     /// The code of a one-element operand.
@@ -668,7 +957,7 @@ impl ProgProcess {
                 let x = blocks(ctx, a, lo, sa, n.len)?;
                 let y = blocks(ctx, b, lo, sb, n.len)?;
                 if g.rel() {
-                    self.codes[i] = g.rel_code(x == y);
+                    self.codes[i] = g.rel_code(blocks_eq(x, y));
                 } else {
                     let (x, y) = (x.as_chunks::<32>().0, y.as_chunks::<32>().0);
                     for ((o, x), y) in hi[0].as_chunks_mut::<32>().0.iter_mut().zip(x).zip(y) {
@@ -702,6 +991,28 @@ fn blocks<'a>(
 
 impl Process for ProgProcess {
     fn run(&mut self, ctx: &mut Ctx<'_>) -> Result<(), SimError> {
+        if let Some(e) = self.table_entry(ctx)? {
+            if self.check || cfg!(debug_assertions) {
+                let n = self.stepped_entry(ctx)?;
+                if n != e {
+                    return Err(ctx.error(ErrorKind::Internal(format!(
+                        "the table of a kernel program gives entry {e:#x}, its nodes {n:#x} \
+                         (this is a bug in yavs)"
+                    ))));
+                }
+            }
+            if e != NO_ARM {
+                let p = &self.parts[0];
+                let delay = self.arms[(e >> 4) as usize].delay;
+                ctx.assign_code(p.driver, Some(p.dst), delay, e & 15, self.mode)?;
+            }
+            if !ctx.wait_same() {
+                for r in &self.waits {
+                    ctx.wait_on(*r)?;
+                }
+            }
+            return Ok(());
+        }
         for ai in 0..self.arms.len() {
             let arm = &self.arms[ai];
             let (cn, vn, delay) = (arm.cond_nodes.clone(), arm.val_nodes.clone(), arm.delay);

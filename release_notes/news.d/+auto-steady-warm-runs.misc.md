@@ -1,0 +1,1 @@
+Warm runs of the default tier are steadier: a process that each run leaves interpreted no longer gets a late compile for nothing after about ten runs, and code linked from the compilation cache early in a run is no longer timed against the interpreter, which held up the rest of the start.

@@ -2364,6 +2364,12 @@ impl Worker {
         self.earlier.base.is_some() && !self.early.is_empty()
     }
 
+    /// Whether code just published is measured (`trial`): not code linked from the cache before
+    /// the count gate (`link`), whose run was measured already and whose windows held the looks.
+    fn tries(&self, link: bool) -> bool {
+        !link || self.total >= self.gate
+    }
+
     /// The earlier runs of this program found it long (`Profile::long`, from their work).
     fn long_before(&self) -> bool {
         self.earlier.long
@@ -3602,9 +3608,12 @@ impl Worker {
         // compile by the payback rule (`threshold`: the rule's price, the object cache making it a
         // link), maintainer 2026-10-27 (#679): the compile is paid once and the cache serves the runs
         // after. A process that can have copies is held to it by each copy's own kind when the copy
-        // runs (`see`): a `BigLoop` copy of a `Big` process.
-        for &(id, us, _) in &p.hot {
+        // runs (`see`): a `BigLoop` copy of a `Big` process. The time counts as for held lines
+        // (`held_window`): summed over every run, a process each run held reached the price after
+        // ten runs and cost one of them a compile for nothing. One judged better stays.
+        for &(id, us, runs, ok) in &p.hot {
             let id = FuncId(id);
+            let us = if ok { us } else { held_window(us, runs) };
             let fine = self.prog.funcs.get(id).is_some_and(|f| !f.spare)
                 && self.prog.base_of(id) == id
                 && !p.lost.contains(&id.0)
@@ -4919,11 +4928,13 @@ impl AutoTier {
                                     }
                                 }
                                 // (A first link is not tried: nothing was seen of it yet, and the
-                                // windows of a run with no looks held the compile thread for the run.)
+                                // windows of a run with no looks held the compile thread for the run.
+                                // Nor a link before the count gate: its share is a few looks, and the
+                                // windows held every other link of a warm run, 2 percent of it.)
                                 if linked {
                                     pending.cands.retain(|&c| c != id);
                                 }
-                                if linked && link.is_none() {
+                                if linked && link.is_none() && w.tries(true) {
                                     sh.trial.store(true, Ordering::SeqCst);
                                     w.trial(id, &sh.halt);
                                     sh.trial.store(false, Ordering::SeqCst);
@@ -4934,10 +4945,13 @@ impl AutoTier {
                             let first = ids.first().map(|&(id, _)| id);
                             w.announce(&ids);
                             let mut root_done = false;
+                            let mut root_hit = false;
                             w.early_root = early;
                             for (i, (id, part)) in ids.into_iter().enumerate() {
+                                let hits = w.generator.cache_hits();
                                 let done = w.compile(id, sampled && i == 0, part);
                                 root_done |= done && i == 0;
+                                root_hit |= i == 0 && w.generator.cache_hits() != hits;
                                 // Its callees compile for its sake only.
                                 if !done && i == 0 {
                                     break;
@@ -4955,10 +4969,14 @@ impl AutoTier {
                             pending.asked.extend(free);
                             pending.probes.append(&mut w.relink);
                             // (Not a root the profile asked for: its share of the run is not known
-                            // yet, and the run as a whole is judged at its end.)
-                            if let (Some(id), true) =
-                                (first, root_done && sampled && !early)
-                            {
+                            // yet, and the run as a whole is judged at its end. Nor a root linked
+                            // from the cache before the count gate, as on the probe path: the run
+                            // that compiled it was measured, and the windows held the looks and
+                            // every link of the run behind them, 2 percent of a warm run.)
+                            if let (Some(id), true) = (
+                                first,
+                                root_done && sampled && !early && w.tries(root_hit),
+                            ) {
                                 sh.trial.store(true, Ordering::SeqCst);
                                 w.trial(id, &sh.halt);
                                 sh.trial.store(false, Ordering::SeqCst);
@@ -5163,7 +5181,7 @@ impl AutoTier {
             eprintln!(
                 "trace: profile: stored {} hot ({} judged), {} lost; this run {cpu} us, {work} us of work ({} us the other threads'), last {:?} us, {:?} us of work, long {} (was {}), {} compiled early",
                 p.hot.len(),
-                p.hot.iter().filter(|h| h.2).count(),
+                p.hot.iter().filter(|h| h.3).count(),
                 p.lost.len(),
                 crate::work::work_us(pool),
                 job.earlier.base,

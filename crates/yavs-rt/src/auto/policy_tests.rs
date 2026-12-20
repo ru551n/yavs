@@ -348,6 +348,18 @@ impl crate::Generator for CachedStub {
     }
 }
 
+/// Code linked from the cache before the count gate is not measured (its windows held the looks
+/// and every link behind them); compiled code is, and a link after the gate.
+#[test]
+fn a_link_before_the_count_gate_is_not_tried() {
+    let (mut w, _) = worker(200);
+    (w.counted, w.gate, w.total) = (true, super::COUNT_GATE, super::COUNT_GATE - 1);
+    assert!(!w.tries(true), "a link before the gate");
+    assert!(w.tries(false), "a compile before the gate");
+    w.total = super::COUNT_GATE;
+    assert!(w.tries(true) && w.tries(false), "after the gate");
+}
+
 /// What the count asks for and the cache lists is linked at once once a run of the program left a
 /// profile, or the gate rule lets the cache link early; once, and only what the list names.
 #[test]
@@ -835,4 +847,44 @@ fn a_cheap_subprogram_called_by_compiled_code_is_not_held_for_its_seen_time() {
     );
     w.wait_big = 0.0;
     assert!(w.unrepaid_by(g, false), "the knob off holds every body");
+}
+
+/// A hot process of the profile is compiled early once the time of its last `EARLY_RUNS` runs repays
+/// its compile (`held_window`), not once the time of every run summed does: summed, a process each
+/// run held reached the price after ten runs and cost that run a compile for nothing.
+#[test]
+fn the_profile_counts_the_hot_time_of_the_last_runs() {
+    let (prog, p) = process(150, 0);
+    let runs = |per_run: u64, n: usize| -> Vec<bool> {
+        let mut earlier = super::Profile::default();
+        let mut early = Vec::new();
+        for _ in 0..n {
+            let mut w = worker_of(prog.clone());
+            assert!(!w.prog.specialisable(p));
+            w.use_profile(earlier.clone());
+            early.push(w.early.contains_key(&p));
+            let snap = super::profile::Snapshot {
+                total: 4 * per_run,
+                seen: vec![(p.0, per_run)],
+                ..Default::default()
+            };
+            earlier = super::profile::next(&earlier, &snap, 1_000_000, 1_000_000, u64::MAX);
+            earlier = super::Profile::parse(&earlier.render()).expect("its text");
+        }
+        early
+    };
+    let at = worker_of(prog.clone()).threshold(p);
+    let window = super::profile::EARLY_RUNS;
+    // Below a window's share each run: never, however many runs (summed it crossed at run 6).
+    assert!(runs(at / (window + 1), 30).iter().all(|&e| !e));
+    // Above it: within the window, and from then on.
+    let e = runs(at / window + 1, 12);
+    assert!(!e[0] && e[window as usize..].iter().all(|&e| e), "{e:?}");
+    // One judged better stays early, whatever its window.
+    let mut w = worker_of(prog.clone());
+    w.use_profile(super::Profile {
+        hot: vec![(p.0, at, 40, true)],
+        ..Default::default()
+    });
+    assert!(w.early.contains_key(&p));
 }

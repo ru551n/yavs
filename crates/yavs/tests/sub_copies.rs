@@ -602,3 +602,205 @@ fn warm_runs_with_other_copy_ids_link_the_same_code() {
         }
     }
 }
+
+/// Plain vectors: a copy is keyed on their bounds only where they size an object or the result
+/// (`opt/subcopy.rs` `sizing`), in both directions, with null ranges, negative bounds and over more
+/// than one plane block; the loop over a vector's range alone makes no copy.
+const VECTORS: &str = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+
+package vp is
+  function gray(v : std_ulogic_vector) return std_ulogic_vector;
+  function count(v : std_ulogic_vector) return natural;
+  function pick(v : std_ulogic_vector; i : integer) return std_ulogic;
+  type ibits is array (integer range <>) of bit;
+  function flip(v : ibits) return ibits;
+end package;
+
+package body vp is
+  -- Locals and the result sized from the argument.
+  function gray(v : std_ulogic_vector) return std_ulogic_vector is
+    variable s, r : std_ulogic_vector(v'range) := (others => '0');
+  begin
+    if v'length = 0 then
+      return v;
+    end if;
+    s := v;
+    if v'ascending then
+      r := s xor (s(s'left + 1 to s'right) & '0');
+    else
+      r := s xor ('0' & s(s'left downto s'right + 1));
+    end if;
+    return r;
+  end function;
+  -- Only a loop over the range: no copy.
+  function count(v : std_ulogic_vector) return natural is
+    variable n : natural := 0;
+  begin
+    for i in v'range loop
+      if v(i) = '1' then
+        n := n + 1;
+      end if;
+    end loop;
+    return n;
+  end function;
+  -- An index out of a local sized from the argument.
+  function pick(v : std_ulogic_vector; i : integer) return std_ulogic is
+    variable c : std_ulogic_vector(v'range) := v;
+  begin
+    return c(i);
+  end function;
+  -- Negative bounds: the result reversed in the argument's own range.
+  function flip(v : ibits) return ibits is
+    variable r : ibits(v'range);
+  begin
+    for i in v'range loop
+      r(i) := v(v'left + v'right - i);
+    end loop;
+    return r;
+  end function;
+end package body;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.vp.all;
+
+entity vsub is
+  generic (lo : integer := 0; hi : integer := 7; up : boolean := false; bad : integer := 99);
+  port (clk : in bit);
+end entity;
+
+architecture a of vsub is
+begin
+  process (clk)
+    variable d : std_ulogic_vector(hi downto lo) := (others => '0');
+    variable u : std_ulogic_vector(lo to hi) := (others => '1');
+    variable n, sum : natural := 0;
+    variable idx : integer;
+    variable neg : ibits(lo - 9 to hi - 9) := (others => '0');
+  begin
+    if clk = '1' then
+      n := n + 1;
+      if d'length > 0 then
+        d(lo + n mod d'length) := not d(lo + n mod d'length);
+        u(lo + (n * 3) mod u'length) := 'X';
+      end if;
+      sum := (sum * 5 + count(gray(d)) + count(gray(u)) + count(d)) mod 1000003;
+      if neg'length > 0 then
+        neg(neg'left) := not neg(neg'left);
+        neg := flip(neg);
+        sum := (sum + bit'pos(neg(neg'right)) * 7 + bit'pos(neg(-5 + lo mod 2))) mod 1000003;
+      end if;
+      if up then
+        sum := (sum + count(gray(u(lo to hi)))) mod 1000003;
+      end if;
+      if n = 6 and d'length > 0 then
+        idx := lo;
+        if bad /= 99 then
+          idx := bad;
+        end if;
+        sum := sum + std_ulogic'pos(pick(d, idx)) + std_ulogic'pos(pick(u, lo));
+      end if;
+      if n mod 8 = 0 then
+        report integer'image(lo) & " " & integer'image(hi) & " " & integer'image(sum)
+          & " " & to_string(gray(d)) & " " & to_string(gray(u));
+      end if;
+    end if;
+  end process;
+end architecture;
+
+entity vtop is
+  generic (bad : integer := 99; few : boolean := false);
+end entity;
+
+architecture a of vtop is
+  signal clk : bit := '0';
+begin
+  u0 : entity work.vsub generic map (0, 7, false) port map (clk);
+  u1 : entity work.vsub generic map (3, 15, true, bad) port map (clk);
+  -- (`few`: the copies the counters compare stay below the reserved slots.)
+  g : if not few generate
+    u2 : entity work.vsub generic map (4, 3, false) port map (clk);
+    u3 : entity work.vsub generic map (1, 70, true) port map (clk);
+  end generate;
+  clk <= not clk after 5 ns;
+  process
+  begin
+    wait for 500 ns;
+    std.env.finish;
+  end process;
+end architecture;
+"#;
+
+#[test]
+fn plain_vectors_get_copies_only_where_their_bounds_size_objects() {
+    let d = tempdir("sub_copies_vectors");
+    std::fs::write(d.join("v.vhd"), VECTORS).expect("write");
+    let work = format!("work:{}", d.join("lib").display());
+    let a = yavs(
+        &d,
+        &[],
+        &["analyze", "--std=2008", "--work", &work, "v.vhd"],
+    );
+    assert_eq!(a.0, 0, "{}", a.2);
+    let go = |env: &[(&str, &str)], tier: &[&str], gens: &[&str]| {
+        let mut args = vec!["run", "--std=2008", "--work", &work, "--no-cache"];
+        args.extend(tier);
+        args.extend(["--threads", "1", "vtop"]);
+        args.extend(gens);
+        yavs(&d, env, &args)
+    };
+    // In range, then an index below and one above the local's range: same text and exit.
+    for gens in [&[][..], &["-gbad=2"], &["-gbad=16"]] {
+        let want = go(&[NO_SUBS], &["--tier=interp"], gens);
+        if gens.is_empty() {
+            assert!(
+                want.1.contains("1 70") || want.2.contains("1 70"),
+                "{}",
+                want.2
+            );
+        } else {
+            assert!(want.2.contains("E3009"), "{}", want.2);
+        }
+        for (env, tier) in [
+            (vec![SPEC], vec!["--tier=interp"]),
+            (vec![], vec!["--tier=clift"]),
+            (vec![SPEC], EAGER.to_vec()),
+        ] {
+            let got = go(&env, &tier, gens);
+            assert_eq!(
+                (&want.0, &want.1, &want.2),
+                (&got.0, &got.1, &got.2),
+                "{tier:?} {gens:?}"
+            );
+        }
+    }
+    // (No limit per function and no inlining in the way of the count.)
+    let per = ("YAVS_SUB_PER", "64");
+    let inl = ("YAVS_NO_INLINE", "1");
+    let c = go(
+        &[SPEC, per, inl, ("YAVS_COUNTERS", "1")],
+        &["--tier=interp"],
+        &["-gfew=true"],
+    );
+    // `gray`, `pick` and `flip` per distinct range; `count` never.
+    let subs = counter(&c.2, "spec_subs");
+    assert!(subs >= 4, "copies of gray: {}", c.2);
+    let all = go(
+        &[
+            SPEC,
+            per,
+            inl,
+            ("YAVS_COUNTERS", "1"),
+            ("YAVS_SUB_ALL", "1"),
+        ],
+        &["--tier=interp"],
+        &["-gfew=true"],
+    );
+    let more = counter(&all.2, "spec_subs");
+    assert!(
+        more > subs,
+        "count is keyed: {subs} copies, {more} keying everything"
+    );
+}

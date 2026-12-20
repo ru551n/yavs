@@ -597,7 +597,7 @@ impl Program {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(f)
-            .or_insert_with(|| crate::opt::subcopy::reads(g).into())
+            .or_insert_with(|| crate::opt::subcopy::keys(self, g).into())
             .clone()
     }
 

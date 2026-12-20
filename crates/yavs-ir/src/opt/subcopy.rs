@@ -67,10 +67,8 @@ pub(crate) fn slots(prog: &Program) -> usize {
         .values()
         .iter()
         .filter(|f| {
-            copyable(f)
-                && f.params
-                    .iter()
-                    .any(|p| p.arr.is_some_and(|t| worth_keying(prog, t)))
+            // (Any array: whether a plain vector's bounds size an object needs the body.)
+            copyable(f) && f.params.iter().any(|p| p.arr.is_some())
         })
         .count();
     n.saturating_mul(4).min(env_usize("YAVS_SUB_SLOTS", 1024))
@@ -236,10 +234,129 @@ pub(crate) fn decode(mut d: &[u8]) -> Vec<(u32, &[u8])> {
     out
 }
 
+/// The slots of `reads` a copy keys on: a descriptor worth keying, or the bounds of a plain vector
+/// that size an object or the result of `g` (`sizing`).
+pub(crate) fn keys(prog: &Program, g: &Func) -> Vec<u32> {
+    let mut out = reads(g);
+    let ps = &g.full().params;
+    let plain = |s: u32| {
+        ps.windows(2)
+            .any(|w| w[1].slot == s && w[0].arr.is_some_and(|t| !worth_keying(prog, t)))
+    };
+    if out.iter().any(|&s| plain(s)) {
+        let sized = sizing(g);
+        out.retain(|&s| !plain(s) || sized.contains(&s));
+    }
+    out
+}
+
+/// The `'dope` or left-bound slots of array parameters whose bounds reach the size of an `Alloc`,
+/// `New`, `NewFill` or `NewFrame`, or the result's bounds (`RetBounds`), in the lowered code of
+/// `g`: a value a copy would fold to a constant, so the objects become fixed blocks. Anything an
+/// operand read from them defines is reached, also through memory of the frame or a descriptor
+/// they were written to; over-approximated (sticky, two passes for loops).
+fn sizing(g: &Func) -> Vec<u32> {
+    let raw = g.full();
+    // Per keyed parameter: its slot and the frame bytes a load of which reads its bounds.
+    let mut keyed: Vec<(u32, i64, i64)> = Vec::new();
+    for w in raw.params.windows(2) {
+        if w[0].arr.is_some() && keyed.len() < 64 {
+            let s = i64::from(w[1].slot);
+            keyed.push((w[1].slot, s, s + if w[0].flat { 24 } else { 8 }));
+        }
+    }
+    let (mut at, mut k): (FxMap<u32, i64>, FxMap<u32, i64>) = Default::default();
+    let mut taint: FxMap<u32, u64> = FxMap::default();
+    let mut mem: FxMap<i64, u64> = FxMap::default();
+    let mut sized = 0u64;
+    for _ in 0..2 {
+        for i in &raw.code {
+            let mut u = 0u64;
+            i.visit(&mut |r, role, _| {
+                if role == crate::Role::Use {
+                    u |= taint.get(&r.0).copied().unwrap_or(0);
+                }
+            });
+            for &r in i.list().and_then(|l| raw.regs(l)).unwrap_or(&[]) {
+                u |= taint.get(&r.0).copied().unwrap_or(0);
+            }
+            let t = |r: Reg| taint.get(&r.0).copied().unwrap_or(0);
+            match *i {
+                Inst::AddrOf {
+                    dst,
+                    space: AddrSpace::Frame,
+                    off,
+                } => {
+                    at.insert(dst.0, i64::from(off));
+                }
+                Inst::Const { dst, v } => {
+                    k.insert(dst.0, v);
+                }
+                Inst::Index {
+                    dst,
+                    base,
+                    pos,
+                    stride,
+                } => {
+                    if let (Some(&o), Some(&p)) = (at.get(&base.0), k.get(&pos.0)) {
+                        at.insert(dst.0, o + p * i64::from(stride));
+                    }
+                }
+                Inst::Move { dst, src } => {
+                    if let Some(&o) = at.get(&src.0) {
+                        at.insert(dst.0, o);
+                    }
+                }
+                Inst::Load { addr, .. } => {
+                    if let Some(&o) = at.get(&addr.0) {
+                        for (n, &(_, lo, hi)) in keyed.iter().enumerate() {
+                            if lo <= o && o < hi {
+                                u |= 1u64 << n;
+                            }
+                        }
+                        u |= mem.get(&o).copied().unwrap_or(0);
+                    }
+                }
+                Inst::Store { addr, src, .. } => {
+                    if let Some(&o) = at.get(&addr.0) {
+                        *mem.entry(o).or_default() |= t(src);
+                    }
+                }
+                Inst::Alloc { size, .. }
+                | Inst::New { size, .. }
+                | Inst::NewFill { size, .. }
+                | Inst::NewFrame { size, .. } => sized |= t(size),
+                Inst::RetBounds { left, right, dir } => sized |= t(left) | t(right) | t(dir),
+                _ => {}
+            }
+            if u != 0 {
+                // What it defines, and the memory a descriptor or a copy is written to.
+                let mut hit: Vec<Reg> = Vec::new();
+                i.visit(&mut |r, role, _| {
+                    if role == crate::Role::Def {
+                        hit.push(r);
+                    }
+                });
+                match *i {
+                    Inst::MakeDope { at: a, .. } => hit.push(a),
+                    Inst::Copy { dst, .. } => hit.push(dst),
+                    _ => {}
+                }
+                for r in hit {
+                    *taint.entry(r.0).or_default() |= u;
+                }
+            }
+        }
+    }
+    (keyed.iter().enumerate())
+        .filter(|&(n, _)| sized & (1u64 << n) != 0)
+        .map(|(_, &(s, ..))| s)
+        .collect()
+}
+
 /// A type whose layout compiled code cannot make inline from a length: a record, or an array of
 /// composites. Knowing such a descriptor removes callbacks and steps and lets the subprogram run on
-/// native frames; knowing one of a plain vector removes an arithmetic step or two and splits the
-/// code of the subprogram, which the first compile has to pay again.
+/// native frames. A plain vector is keyed only where its bounds size an object (`keys`).
 fn worth_keying(prog: &Program, ty: crate::TyId) -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     if *ALL.get_or_init(|| std::env::var_os("YAVS_SUB_ALL").is_some()) {
@@ -456,7 +573,7 @@ impl Walk<'_> {
             let Some(ty) = g.params[j - 1].arr else {
                 continue;
             };
-            if !reads.contains(&p.slot) || !worth_keying(self.prog, ty) {
+            if !reads.contains(&p.slot) {
                 continue;
             }
             if g.params[j - 1].flat {

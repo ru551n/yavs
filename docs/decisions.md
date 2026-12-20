@@ -15469,7 +15469,7 @@ whole-signal read, the call, the result's check and copy, the wide drive).
 
 **Why.** A record or an array of composites passed to a subprogram costs a layout at each field, through a callback or a step, and keeps the subprogram off native frames, though the descriptor never changes in a run.
 
-**Which descriptors.** Only those of a record or of an array of composites or several dimensions (`worth_keying`): compiled code makes the layout of a plain vector inline from its length, so such a copy would save little and split the code. Only those the lowered code of the callee reads and whose slot nothing writes or lets a pointer to (`reads`). Both are properties of the type and the code, no threshold.
+**Which descriptors.** Only those of a record or of an array of composites or several dimensions (`worth_keying`): compiled code makes the layout of a plain vector inline from its length, so such a copy would save little and split the code. (Since 2026-12-20 also a plain vector whose bounds size an object or the result of the callee: "Copies of subprograms for plain vectors whose bounds size objects".) Only those the lowered code of the callee reads and whose slot nothing writes or lets a pointer to (`reads`). Both are properties of the type and the code, no threshold.
 
 **Stored form.** Copy ids differ per run, so a stored copy calls the subprogram itself and lists its calls of copies with what they are for (`CopyBlob::calls`); they are made again on load. A refused copy (no slot, `YAVS_SUB_PER`) leaves the call as a call of the subprogram, which handles any descriptor.
 
@@ -18568,3 +18568,34 @@ none: a direct call the buffer lost is redirected at decode.
 - **Why.** cocotb does not add yavs to itself (it accepts no new simulators), so its users look for it by name here. This replaces the 2026-10-28
   ruling that the site never names cocotb.
 - **Who decided.** User, 2026-12-18.
+
+## Copies of subprograms for plain vectors whose bounds size objects (yavs-ir `opt/subcopy.rs` `keys`, `sizing`, 2026-12-20)
+
+Written by Claude.
+
+- **Decision: a plain vector's bounds are keyed too when the callee's lowered code sizes an object or its result from
+  them**: an `Alloc`, `New`, `NewFill` or `NewFrame` whose size, or a `RetBounds` whose bounds, depend on what it loads
+  from the bounds (flat) or through the `'dope` slot (`sizing`, a forward pass over the lowered code that follows
+  values through registers, frame words and descriptors written from them; over-approximated). Records and arrays of
+  composites stay keyed as before (`worth_keying`); a vector whose bounds the callee only loops over or compares is
+  still not keyed. The reserved slots count every copyable subprogram with an array parameter (header only; the body
+  decides at the call). This replaces the 2026-11-03 rule "a plain vector has none" for those callees.
+- **Why the 2026-11-03 rule changes.** That rule assumed a copy of a plain vector removes "an arithmetic step or two"
+  because compiled code makes such a layout inline. A small helper of a common library (`to_gray` on an unconstrained
+  vector, called with bounds a generic fixes) showed otherwise: the generic body makes its locals and result from
+  the bounds at every call (two `NewFrame`, two layouts, a run-time sized concatenation and several temporaries),
+  about 1 700 host instructions a call under `--tier=clift` against about 700 for the same body with a constrained
+  formal. The callers were specialised copies already (content-addressed, one copy shared by the instances with the
+  same data), so only the keying rule kept the call generic. Keying every plain vector (`YAVS_SUB_ALL=1`) made 36
+  copies on Microwatt for nothing (+0.2 to 0.3 percent instructions); the sizing rule makes 5 there.
+- **Measured** (Cranelift bench builds of `54865db11` and this change, `--tier=auto`, instructions:u of all threads,
+  caches wiped per world for the cold run, 2nd warm run): the resync testbench of a CPU and DDR design, warm
+  232.7 to 211.6 G (-9.1 %), cold 286.6 to 266.5 G (-7.0 %), copies of subprograms 1 to 18, cache 28.6 to 28.8 MB;
+  a short firmware testbench of the same family warm -2.0 %, cold +1.7 % (4 more copies compiled), cache +4 %;
+  neorv32 1000 us, GRLIB, Microwatt warm within -0.4 to +0.1 %, cold equal or lower, copies +2, +16, +5. Outputs
+  equal. Cycles on a loaded host: the CPU and DDR testbench -1.8 to -3.9 % warm.
+- **Not reached.** `--tier=clift` makes no process copies, so its shared code keeps the generic call; a caller whose
+  bounds are not constants in its copy too.
+- **Test.** `crates/yavs/tests/sub_copies.rs` `plain_vectors_get_copies_only_where_their_bounds_size_objects`
+  (both directions, null ranges, more than one plane block, index errors in a local sized from the argument on
+  every tier; copies made for the sizing functions and not for the loop-only one).

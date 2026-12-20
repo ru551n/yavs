@@ -363,6 +363,13 @@ fn elab_restart_report() {
         ],
     );
 }
+// Two timed models that wake together: each run committed in the batch loop.
+case!(
+    timed_models,
+    "n=50,100",
+    &[],
+    [("timed_commits", Min(190)), ("timeouts_queued", Min(190))]
+);
 case!(
     clk_toggle,
     "q=",

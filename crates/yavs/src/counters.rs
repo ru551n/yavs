@@ -50,6 +50,7 @@ pub fn report(s: yavs_kernel::Stats, rt: Option<&yavs_interp::Runtime>) {
         ("update_timed", s.update_timed),
         ("update_general", s.update_general),
         ("quick_applied", s.quick_applied),
+        ("timed_commits", s.timed_commits),
         ("direct_codes", s.direct_codes),
         ("direct_planes", s.direct_planes),
         ("direct_bytes", s.direct_bytes),

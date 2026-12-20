@@ -235,6 +235,8 @@ pub struct Stats {
     pub update_fast: u64,
     pub update_timed: u64,
     pub update_general: u64,
+    /// Runs that ended in a plain timed wait, committed in the batch loop (`commit_timed`).
+    pub timed_commits: u64,
     /// Scalar and byte transactions applied as quick transactions (no waveform).
     pub quick_applied: u64,
     /// Direct entries committed from process lists: single codes, plane vectors, byte signals.
@@ -4960,8 +4962,27 @@ impl SimControl {
                                                 self.empty_delta |= st.take_phantoms();
                                             }
                                         }
-                                    } else {
+                                    } else if init
+                                        || postponed
+                                        || failed
+                                        || !commit_timed(
+                                            meta,
+                                            st,
+                                            p,
+                                            now,
+                                            &mut self.queue,
+                                            &mut self.stats,
+                                        )
+                                    {
                                         late.push(p);
+                                    } else {
+                                        self.serial_ran |= meta.flags.serial;
+                                        self.direct.append(&mut st.out);
+                                        self.directv.append(&mut st.outv);
+                                        self.directb.append(&mut st.outb);
+                                        if !st.phantoms.is_empty() {
+                                            self.empty_delta |= st.take_phantoms();
+                                        }
                                     }
                                 }
                             }))
@@ -5997,6 +6018,59 @@ fn note_idle(
     meta.idle_state = 1 + u8::from(assigned);
     *armed = false;
     false
+}
+
+/// The commit of a run that ended in a plain timed wait (`wait for`: a future deadline, no
+/// sensitivity now or at the last wait, no edge, no effect), as `commit_rest` makes it, in the batch
+/// loop while the slot is hot: its drives and timeout queued, the lists left to the caller. False
+/// (nothing done) for any other run.
+#[inline(always)]
+fn commit_timed(
+    meta: &mut ProcMeta,
+    st: &mut ProcState,
+    p: u32,
+    now: Time,
+    queue: &mut Queue,
+    stats: &mut Stats,
+) -> bool {
+    let Some(t) = st.deadline else {
+        return false;
+    };
+    if t == now
+        || st.again
+        || st.matched != 0
+        || meta.perm != 0
+        || meta.wkey != crate::process::NO_EDGE
+        || st.wait_key != crate::process::NO_EDGE
+        || !st.sens.is_empty()
+        || !st.sens_prev.is_empty()
+        || !st.effects.is_empty()
+    {
+        return false;
+    }
+    st.check_flags();
+    meta.ready = false;
+    meta.resumed = true;
+    meta.idle_state = 0;
+    meta.shadow = false;
+    meta.by_timeout = false;
+    for &(t, d) in st.scheduled.iter() {
+        queue.push(now, t, Entry::Driver(d.0));
+    }
+    st.scheduled.clear();
+    // `commit_rest`'s timeout rule: the queued one stays when it is this wait's deadline.
+    if st.armed.is_none() || st.act & ACT_TIMER != 0 && st.deadline != st.armed {
+        if st.armed.take().is_some() {
+            meta.tmo += 1;
+        }
+        meta.tmo += 1;
+        st.armed = Some(t);
+        stats.timeouts_queued += 1;
+        queue.push(now, t, Entry::Timeout(p, meta.tmo));
+    }
+    st.deadline = None;
+    stats.timed_commits += 1;
+    true
 }
 
 /// `SimControl::wake` on the fields it touches, for a caller that holds borrows of others.

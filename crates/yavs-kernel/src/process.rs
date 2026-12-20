@@ -2778,6 +2778,13 @@ impl Ctx<'_> {
             && self.sh.signals[info.signal.0 as usize].cur_holds(r.offset, n, planes)
     }
 
+    /// Compiled code handed over every drive it kept (`yavs_rt_drive_flush`): its skip gate word,
+    /// which keeping zeroed, again as `gate_same` reads it.
+    #[inline]
+    pub fn gate_reopen(&mut self) {
+        *self.st.gate[0].get_mut() = self.st.gate_base[0] & !self.st.gate_taken;
+    }
+
     /// Assignments of this run were skipped without asking the kernel (`ProcState::gate` in compiled
     /// code, a record drive against its image): the same effect as the kernel's own skip, the run's
     /// delta stays.

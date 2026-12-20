@@ -1326,8 +1326,8 @@ begin
 end architecture;
 "#;
 
-/// Kept scalar drives that change, handed over before a whole-value drive: the held vectors after
-/// them are taken first by the runtime, but not a later drive of a kernel driver that has an entry
+/// Kept scalar drives that change, handed over before a whole-value drive: the held values after
+/// them are skipped in compiled code, but not a later drive of a kernel driver that has an entry
 /// of the run (the last drives of `v(3)` and of `v` win: `v` holds).
 const KEPT_THEN_HELD: &str = r#"
 library ieee;
@@ -1609,9 +1609,10 @@ fn held_first(name: &str, text: &str, after: &str) -> (u64, u64) {
 fn drives_kept_and_handed_over_leave_the_others_open() {
     against_interp("compiled_gate_kept_then_held", KEPT_THEN_HELD);
     let (held, inline) = held_first("compiled_gate_kept_then_held_n", KEPT_THEN_HELD, "2");
+    // Handing the kept drives over opens the compare again (`Ctx::gate_reopen`).
     assert!(
-        held + inline > 100 || !COUNTING,
-        "only {held} + {inline} held drives taken first"
+        inline > 100 || !COUNTING,
+        "only {inline} held drives skipped in compiled code ({held} by the runtime)"
     );
 }
 

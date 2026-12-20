@@ -1601,6 +1601,8 @@ pub extern "C" fn yavs_rt_drive_flush(
     if let Some((c, ds, ss)) = unsafe { direct(&(*mem).fr) } {
         ents = &ents[yavs_interp::direct_drive_bits(c, ds, ss, ents)..];
         if ents.is_empty() {
+            // Nothing kept any more: the skip gate keeping zeroed opens again.
+            c.gate_reopen();
             return GO;
         }
     }

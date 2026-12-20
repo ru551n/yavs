@@ -1,1 +1,1 @@
-Compiled code skips more assignments that give a signal the value it already has: in processes shared by several instances and at elements chosen at run time.
+Compiled code skips more assignments that give a signal the value it already has: in processes shared by several instances, at elements chosen at run time, and after single-bit assignments that were kept for later.

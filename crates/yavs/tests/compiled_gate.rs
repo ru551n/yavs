@@ -1276,6 +1276,56 @@ begin
 end architecture;
 "#;
 
+/// Held slices at run-time elements: in a loop, across a plane word, from a variable, a whole
+/// signal of exactly 64 elements, and values that differ in one element only.
+const DYN_FORMS: &str = r#"
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity top is
+end entity;
+architecture a of top is
+  signal clk : std_logic := '0';
+  signal n : natural := 0;
+  signal s : std_logic_vector(31 downto 0) := x"89abcdef";
+  signal t : std_logic_vector(99 downto 0) := (others => '1');
+  signal u : std_logic_vector(63 downto 0) := x"0123456789abcdef";
+begin
+  clk <= not clk after 5 ns;
+  process (clk)
+    variable k : natural;
+  begin
+    if rising_edge(clk) then
+      for i in 0 to 3 loop
+        s(i * 8 + 7 downto i * 8) <= s(i * 8 + 7 downto i * 8);
+      end loop;
+      if n mod 3 = 0 then
+        s((n mod 4) * 8) <= not s((n mod 4) * 8);
+      end if;
+      k := n mod 11;
+      t(k * 8 + 9 downto k * 8) <= t(k * 8 + 9 downto k * 8);
+      if n mod 5 = 1 then
+        t(k * 8 + 9 downto k * 8) <= not t(k * 8 + 9 downto k * 8);
+      end if;
+      for i in 0 to 1 loop
+        u(i * 32 + 31 downto i * 32) <= u(i * 32 + 31 downto i * 32);
+      end loop;
+      if n mod 7 = 3 then
+        u(63) <= not u(63);
+      end if;
+      n <= n + 1;
+    end if;
+  end process;
+  process (clk)
+  begin
+    if falling_edge(clk) then
+      report integer'image(n) & " " & to_hstring(s) & " " & to_hstring(t) & " " & to_hstring(u);
+      if n = 60 then std.env.finish; end if;
+    end if;
+  end process;
+end architecture;
+"#;
+
 /// Kept scalar drives that change, handed over before a whole-value drive: the held vectors after
 /// them are taken first by the runtime, but not a later drive of a kernel driver that has an entry
 /// of the run (the last drives of `v(3)` and of `v` win: `v` holds).
@@ -1492,16 +1542,30 @@ fn drives_kept_for_other_kernel_drivers_do_not_stop_a_skip() {
 #[test]
 fn held_values_in_code_that_is_no_copy() {
     against_interp_after("compiled_gate_shared", SHARED_FORMS, "1000000");
-    let held = held_first("compiled_gate_shared_n", SHARED_FORMS, "1000000");
+    let (held, inline) = held_first("compiled_gate_shared_n", SHARED_FORMS, "1000000");
+    // The compare tests the table entry's form where no fact gives it.
     assert!(
-        held > 100 || !COUNTING,
-        "only {held} held drives taken first"
+        inline > 100 || !COUNTING,
+        "only {inline} held drives skipped in compiled code ({held} by the runtime)"
     );
 }
 
-/// The fused whole-value drives of `text` on `--tier=clift` that the runtime found held before the
-/// kernel's look-ups (`drive_src_held`), copies made after `after` activations.
-fn held_first(name: &str, text: &str, after: &str) -> u64 {
+#[test]
+fn held_values_at_run_time_elements_with_and_without_a_copy() {
+    for after in ["2", "1000000"] {
+        against_interp_after("compiled_gate_dyn", DYN_FORMS, after);
+        let (held, inline) = held_first("compiled_gate_dyn_n", DYN_FORMS, after);
+        assert!(
+            inline > 100 || !COUNTING,
+            "after {after}: only {inline} held drives skipped in compiled code ({held} by the runtime)"
+        );
+    }
+}
+
+/// The fused whole-value drives of `text` on `--tier=clift` found held before the kernel's
+/// look-ups: by the runtime (`drive_src_held`) and by compiled code (`gate_checked`), copies made
+/// after `after` activations.
+fn held_first(name: &str, text: &str, after: &str) -> (u64, u64) {
     let d = tempdir(name);
     std::fs::write(d.join("t.vhd"), text).expect("write");
     let work = format!("work:{}", d.join("lib").display());
@@ -1513,7 +1577,11 @@ fn held_first(name: &str, text: &str, after: &str) -> u64 {
     assert_eq!(a.0, 0, "{}", a.2);
     let (rc, _, e) = yavs(
         &d,
-        &[("YAVS_SPEC_AFTER", after), ("YAVS_COUNTERS", "1")],
+        &[
+            ("YAVS_SPEC_AFTER", after),
+            ("YAVS_COUNTERS", "1"),
+            ("YAVS_INLCMP", "check"),
+        ],
         &[
             "run",
             "--std=2008",
@@ -1526,18 +1594,24 @@ fn held_first(name: &str, text: &str, after: &str) -> u64 {
         ],
     );
     assert_eq!(rc, 0, "{e}");
-    e.lines()
-        .find_map(|l| l.strip_prefix("counters: drive_src_held="))
-        .map_or(0, |n| n.parse().expect("a number"))
+    let count = |k: &str| {
+        e.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map_or(0, |n| n.parse().expect("a number"))
+    };
+    (
+        count("counters: drive_src_held="),
+        count("counters: gate_checked="),
+    )
 }
 
 #[test]
 fn drives_kept_and_handed_over_leave_the_others_open() {
     against_interp("compiled_gate_kept_then_held", KEPT_THEN_HELD);
-    let held = held_first("compiled_gate_kept_then_held_n", KEPT_THEN_HELD, "2");
+    let (held, inline) = held_first("compiled_gate_kept_then_held_n", KEPT_THEN_HELD, "2");
     assert!(
-        held > 100 || !COUNTING,
-        "only {held} held drives taken first"
+        held + inline > 100 || !COUNTING,
+        "only {held} + {inline} held drives taken first"
     );
 }
 

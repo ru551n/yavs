@@ -12474,6 +12474,63 @@ impl Gen<'_> {
         self.b.ins().bor(d, delay)
     }
 
+    /// `value_differs` at delay zero for the `len` logic elements of reference `sig` (registers
+    /// `sig`, `sig + 1`) whose form no fact gives: on to `other` unless `len` is 1 to 64 and the
+    /// table entry offers the planes and holds the elements in one plane word.
+    fn value_differs_dyn(&mut self, sig: Reg, len: Value, w: Value, other: Block) -> Value {
+        let (ent, off) = self.sig_entry(sig, None, other);
+        let kl = self.const_of(len);
+        if !kl.is_some_and(|k| (1..=64).contains(&k)) {
+            let l1 = self.b.ins().iadd_imm_s(len, -1);
+            let small = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, l1, 64);
+            self.guard(small, other);
+        }
+        let blocks = self.ent_ld(ent, SIG_PLANES);
+        let has = self.b.ins().icmp_imm_s(IntCC::NotEqual, blocks, 0);
+        self.guard(has, other);
+        // (`off` is below 2^32 and `len` at most 64: no wrap.)
+        let plen = self.ent_ld(ent, SIG_PLEN);
+        let used = self.b.ins().iadd(off, len);
+        let inside = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, used, plen);
+        self.guard(inside, other);
+        let first = self.ent_ld(ent, SIG_OFF);
+        let e = self.b.ins().iadd(first, off);
+        let sh = self.b.ins().band_imm_s(e, 63);
+        let end = self.b.ins().iadd(sh, len);
+        let fits = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, end, 64);
+        self.guard(fits, other);
+        let blk = self.b.ins().ushr_imm_s(e, 6);
+        let at = self.b.ins().ishl_imm_s(blk, 5);
+        let pb = self.b.ins().iadd(blocks, at);
+        let (t, gm) = (MemFlagsData::trusted(), self.gf);
+        let mut acc = self.c64(0);
+        for k in 0..4 {
+            let c = self.b.ins().load(I64, t, pb, 8 * k);
+            let v = self.b.ins().load(I64, gm, w, 8 * k);
+            let v = self.b.ins().ishl(v, sh);
+            let x = self.b.ins().bxor(c, v);
+            acc = self.b.ins().bor(acc, x);
+        }
+        let mask = match kl {
+            Some(k) => self.c64(low_bits(k as u64) as i64),
+            None => {
+                // (1 << len) - 1 for len 1 to 64: all ones shifted right by 64 - len.
+                let ones = self.c64(-1);
+                let c64v = self.c64(64);
+                let r = self.b.ins().isub(c64v, len);
+                self.b.ins().ushr(ones, r)
+            }
+        };
+        let mask = self.b.ins().ishl(mask, sh);
+        self.b.ins().band(acc, mask)
+    }
+
     /// A `Drive` of one waveform element to a single-range target through `yavs_rt_drive`
     /// (`TierHost::drive_block`: at most 64 logic elements assigned from the element's first
     /// plane block, a wider one a block of planes per 64, or one cell of an integer, enumeration
@@ -12960,6 +13017,22 @@ impl Gen<'_> {
                 self.gate_test(g, driver, call);
                 let zero = self.c64(0);
                 let x = self.value_differs(sv, f, zero, ps, 0, call);
+                let hit = self.b.create_block();
+                self.b.ins().brif(x, call, &[], hit, &[]);
+                self.b.switch_to_block(hit);
+                let w = self.b.ins().iadd_imm_s(ps, -8);
+                self.gate_hit(pc, driver, t, w, 1);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(call);
+            } else if known.is_none()
+                && nb == 32
+                && let Some(g) = self.gate_for(driver)
+            {
+                // Shared code (no facts) or a reference made at run time: the same compare after
+                // the table entry's form is tested here.
+                let call = self.b.create_block();
+                self.gate_test(g, driver, call);
+                let x = self.value_differs_dyn(t, len, ps, call);
                 let hit = self.b.create_block();
                 self.b.ins().brif(x, call, &[], hit, &[]);
                 self.b.switch_to_block(hit);

@@ -6811,14 +6811,36 @@ impl Gen<'_> {
         let dir = self.mem_ld(MEM_PMEMO);
         let has = self.b.ins().icmp_imm_s(IntCC::NotEqual, dir, 0);
         test(self, has);
-        let ent = (yavs_interp::MEMO_DIR_ENTS
-            + callee.0 as usize % yavs_interp::MEMO_DIR * yavs_interp::MEMO_ENT_SIZE)
-            as i32;
-        let fv = self.b.ins().load(I64, tf, dir, ent + MEMO_ENT_FUNC as i32);
-        let mine = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, fv, i64::from(callee.0));
+        // A copy of a subprogram has its id only through its symbol (`fid`): its entry is found
+        // at run time, so stored code stays right in a run that numbers the copies otherwise.
+        let (eb, ent, mine) = if self.imp.ids.contains_key(&callee) {
+            let id = self.fid(callee);
+            let id = self.b.ins().uextend(I64, id);
+            let k = self.b.ins().urem_imm_u(id, yavs_interp::MEMO_DIR as i64);
+            let off = self
+                .b
+                .ins()
+                .imul_imm_s(k, yavs_interp::MEMO_ENT_SIZE as i64);
+            let at = self.b.ins().iadd(dir, off);
+            let fv = self.b.ins().load(
+                I64,
+                tf,
+                at,
+                (yavs_interp::MEMO_DIR_ENTS + MEMO_ENT_FUNC) as i32,
+            );
+            let mine = self.b.ins().icmp(IntCC::Equal, fv, id);
+            (at, yavs_interp::MEMO_DIR_ENTS as i32, mine)
+        } else {
+            let ent = (yavs_interp::MEMO_DIR_ENTS
+                + callee.0 as usize % yavs_interp::MEMO_DIR * yavs_interp::MEMO_ENT_SIZE)
+                as i32;
+            let fv = self.b.ins().load(I64, tf, dir, ent + MEMO_ENT_FUNC as i32);
+            let mine = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, fv, i64::from(callee.0));
+            (dir, ent, mine)
+        };
         // No function went off for all since the table was shown (`Pre::memo_off`).
         let offp = self.b.ins().load(I64, tf, dir, MEMO_DIR_OFF_AT as i32);
         let off = self.b.ins().load(I64, MemFlagsData::new(), offp, 0);
@@ -6873,12 +6895,12 @@ impl Gen<'_> {
         }
         let x = self.b.ins().rotl_imm_s(h, 5);
         h = self.b.ins().imul_imm_s(x, MEMO_K as i64);
-        let tab = self.b.ins().load(I64, tf, dir, ent + MEMO_ENT_TAB as i32);
+        let tab = self.b.ins().load(I64, tf, eb, ent + MEMO_ENT_TAB as i32);
         // A key's two slots (`pmemo::ways`): the low bits of the hash and its top bits; the
         // second unless the first has the hash. An empty one reads as the directory's `none`
         // (no key matches it), so no branch is taken before the slot's words are compared.
-        let mask = self.b.ins().load(I64, tf, dir, ent + MEMO_ENT_MASK as i32);
-        let shift = self.b.ins().load(I64, tf, dir, ent + MEMO_ENT_SHIFT as i32);
+        let mask = self.b.ins().load(I64, tf, eb, ent + MEMO_ENT_MASK as i32);
+        let shift = self.b.ins().load(I64, tf, eb, ent + MEMO_ENT_SHIFT as i32);
         let none = self.b.ins().iadd_imm_s(dir, MEMO_DIR_NONE as i64);
         let way = |s: &mut Self, i: Value| {
             let io = s.b.ins().ishl_imm_s(i, 3);

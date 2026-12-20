@@ -358,6 +358,36 @@ fn a_warm_run_with_other_generics_is_a_cold_run_with_them() {
     );
 }
 
+/// Compiled code probes the memo of a copy of a subprogram by its id symbol: with every argument
+/// keyed (`YAVS_SUB_ALL`), copies of the memoised `recur` get other ids under other generics, and
+/// the stored code linked in the warm run is the code the lowering makes there (the pre-key check).
+#[test]
+fn stored_memo_probes_of_copies_follow_their_ids() {
+    let (d, work) = prepared("sub_copies_memo_ids");
+    let other = ["-gwa=7", "-gwb=4"];
+    let expected = run(
+        &d,
+        &work,
+        &[NO_SUBS],
+        &["--tier=interp"],
+        &["--no-cache"],
+        &other,
+    );
+    assert_eq!(expected.0, 0, "{}", expected.2);
+    let env = [
+        SPEC,
+        ("YAVS_SUB_ALL", "1"),
+        ("YAVS_CLIFT_PREKEY_CHECK", "1"),
+    ];
+    let first = run(&d, &work, &env, &EAGER, &[], &[]);
+    assert_eq!(first.0, 0, "{}", first.2);
+    let warm = run(&d, &work, &env, &EAGER, &[], &other);
+    assert_eq!(
+        (&expected.0, &expected.1, &expected.2),
+        (&warm.0, &warm.1, &warm.2)
+    );
+}
+
 /// An index out of its range in a copy fails with the text and the call path it has without one.
 #[test]
 fn an_error_in_a_copy_has_its_own_text() {

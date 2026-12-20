@@ -18601,3 +18601,30 @@ Written by Claude.
 - **Test.** `crates/yavs/tests/sub_copies.rs` `plain_vectors_get_copies_only_where_their_bounds_size_objects`
   (both directions, null ranges, more than one plane block, index errors in a local sized from the argument on
   every tier; copies made for the sizing functions and not for the loop-only one).
+
+## Cranelift: a `Deref` of a native frame takes the object found before (yavs-clift `Gen::deref`, `handle_slot`, 2026-12-20, agent)
+
+- **What it was:** every `Deref` of a native frame looked its handle up in the object table (about 17 instructions
+  a hit), also the second and third of the same access variable a line later. A queue search of a verification
+  library (`match_element_data` of a generic queue: `p.data`, `p.next`, three `Deref`s of one handle per iteration,
+  the handle loaded from the variable's slot each time) spent 58 percent of a testbench's instructions in that loop.
+- **Now:** `Gen::derefs` keeps the last 16 `Deref`s (`Found`): the handle's register until it is written, its value,
+  where it was loaded from (`handle_slot`: an 8-byte `Load` in the same block, the frame offset the facts know, else
+  the address register), the result register and its object (`ObjRef`). A `Deref` of the same register or value takes
+  the object while the result register still holds it in `known` (its `hi` equal): nothing that frees or moves an
+  object ran since (`keeps_objects`), and the block is reached through blocks with one way in. A handle loaded from
+  the same place compares the two values first and looks up only when they differ; a handle of another place is
+  looked up as before (comparing with every earlier `Deref` cost a queue benchmark 4.7 percent more instructions).
+  Facts now also pass through a block of a lone jump that is made after the block it leads to (an `if` with
+  `exit` makes `CondBr` to `bX: Br bY` with `bY` earlier), so the third `Deref` of the loop is reached too.
+- **Rules:** the reuse is only as sound as `known`'s `Heap` facts: a new instruction that frees, moves or resizes a
+  heap object stays out of `keeps_objects`. `crates/yavs/tests/clift_deref_reuse.rs`: a list walk equal to the
+  interpreter with reuse counted, and runs where reuse must not happen (a deallocation through another access
+  variable, a call that deallocates, the variable assigned another object, a wait, an object freed in a loop and read
+  before it and in the next iteration); `YAVS_CLIFT_DEREF_MUTANT` (debug builds, keyed) `stale` (no validity check)
+  and `nocmp` (no compare) are caught.
+- **Measured** (Cranelift bench builds, instructions:u and cycles:u, 2416d7b95 against this change): the queue
+  search testbench warm `--tier=auto` 8.13 to 6.84 G instructions (-16 percent) and 3.32 to 3.17 G cycles (-4.5
+  percent, 9 of 9 rounds lower), forced `--tier=clift` -12.8 percent instructions, -4 percent cycles; the loop waits on
+  its loads, so cycles fall less. Other verification-library testbenches, a protected queue benchmark and the CPU
+  designs (NEORV32, GRLIB, Microwatt) within -0.9 to +0.1 percent instructions; outputs equal.

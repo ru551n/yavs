@@ -544,6 +544,18 @@ fn hold_mutant() -> bool {
     *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var_os("YAVS_CLIFT_HOLD_DROP").is_some())
 }
 
+/// `YAVS_CLIFT_DEREF_MUTANT` (debug builds, the mutation test of
+/// `crates/yavs/tests/clift_deref_reuse.rs`): `stale` reuses a `Deref`'s object whatever ran
+/// since, `nocmp` takes a handle loaded from the same slot as the same without comparing.
+fn deref_mutant() -> Option<&'static str> {
+    static ON: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("YAVS_CLIFT_DEREF_MUTANT").ok()?;
+        cfg!(debug_assertions).then_some(())?;
+        ["stale", "nocmp"].into_iter().find(|m| *m == v)
+    })
+}
+
 /// `YAVS_CLIFT_NO_PROOFS=1`: arithmetic keeps its overflow tests where intervals prove them away.
 /// The largest object offset an `Index` with a run-time position lets through when its base's
 /// offset is a constant: one test of the position, and room for constant offsets after it.
@@ -2449,6 +2461,19 @@ struct Held {
     flags: u32,
 }
 
+/// A `Deref` of a native frame: where its handle was loaded from (`handle_slot`), the handle's
+/// register until it is written, its value, the result register and its object. A later `Deref`
+/// of the same register or value, or of the same slot after one compare, reuses the object while
+/// the result register still holds it.
+#[derive(Clone, Copy)]
+struct Found {
+    slot: Option<u64>,
+    reg: Option<Reg>,
+    h: Value,
+    dst: Reg,
+    obj: ObjRef<Value>,
+}
+
 struct Gen<'a> {
     b: FunctionBuilder<'a>,
     /// The program (the constant pool: descriptors `const_dim` reads at compile time).
@@ -2475,6 +2500,8 @@ struct Gen<'a> {
     /// The object the instruction being generated found for its result register: entered in
     /// `known` once `track` has run for it (`ObjRef`).
     objnew: Option<(Reg, ObjRef<Value>)>,
+    /// Recent `Deref`s of a native frame, for `deref`'s reuse.
+    derefs: Vec<Found>,
     /// An upper bound of an object offset an `Index` tested (`IDX_LIMIT`): a constant offset
     /// past it needs no test of its own.
     vmax: HashMap<Value, u64>,
@@ -2914,16 +2941,17 @@ impl MemoShape {
 /// (`Gen::gate_planes`), of an `LCopy` of a count known at run time only (`Gen::lcopy_inline`)
 /// of a test merged into another or settled by an interval (a product's range, a constant-pool
 /// `Pos`), of a call of a cheap memoisable function (`MemoSig::dear`), made without the memo's
-/// probe, of an element operand of an `ieee` native read where it is (`in_place_operands`) and of
-/// its result copied into an element from its words (`in_place_results`).
-static SITES: [std::sync::atomic::AtomicUsize; 11] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 11];
+/// probe, of an element operand of an `ieee` native read where it is (`in_place_operands`), of
+/// its result copied into an element from its words (`in_place_results`) and of a `Deref` that
+/// takes an object found before (`Gen::deref`).
+static SITES: [std::sync::atomic::AtomicUsize; 12] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 12];
 
 /// `[is_x or reduction of a vector, Cat of bytes, LayoutOf from the memo, real to integer, ieee
 /// op over 64 elements, gate with the tables for metavalues, LCopy of a run-time count, merged or
 /// settled test, call without the memo's probe, element operand read in place, result copied
-/// from its words]` sites lowered so far (`YAVS_COUNTERS`).
-pub fn inline_sites() -> [usize; 11] {
+/// from its words, Deref reused]` sites lowered so far (`YAVS_COUNTERS`).
+pub fn inline_sites() -> [usize; 12] {
     SITES
         .each_ref()
         .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
@@ -2931,6 +2959,50 @@ pub fn inline_sites() -> [usize; 11] {
 
 fn note_site(k: usize) {
     SITES[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where `handle`, read by instruction `at`, was loaded from in `at`'s block (an 8-byte `Load`,
+/// its address register not written since): the frame offset the facts know, else that register
+/// (`1 << 63 | r`). Only a hint of the same variable: `deref` compares the values.
+fn handle_slot<V: Copy>(
+    f: &Func,
+    leader: &[bool],
+    at: usize,
+    handle: Reg,
+    known: &[Option<Known<V>>],
+) -> Option<u64> {
+    let mut addr_written = None;
+    for j in (0..at).rev() {
+        let inst = &f.code[j];
+        let mut defs = Vec::new();
+        inst.visit(&mut |r, role, _| {
+            if role == yavs_ir::Role::Def {
+                defs.push(r);
+            }
+        });
+        if defs.contains(&handle) {
+            let Inst::Load {
+                addr,
+                w: yavs_ir::Width::B8,
+                ..
+            } = *inst
+            else {
+                return None;
+            };
+            if addr_written.is_some_and(|w: Vec<Reg>| w.contains(&addr)) {
+                return None;
+            }
+            return match known.get(addr.0 as usize).copied().flatten() {
+                Some(Known::Frame(o)) => Some(o),
+                _ => Some(1 << 63 | u64::from(addr.0)),
+            };
+        }
+        addr_written.get_or_insert_with(Vec::new).extend(defs);
+        if leader[j] {
+            return None;
+        }
+    }
+    None
 }
 
 /// The element count and offsets of an `LCopy` whose run-time tests the constants settle: all
@@ -3353,6 +3425,7 @@ fn gen_func(
         iv: vec![None; f.reg_ty.len()],
         iv_next: None,
         objnew: None,
+        derefs: Vec::new(),
         vmax: HashMap::new(),
         inplace: Vec::new(),
         redirect: HashMap::new(),
@@ -3646,6 +3719,11 @@ fn gen_func(
             g.slices
                 .retain(|s| !defs.iter().any(|d| d.0 == s.0.0 || d.0 == s.0.0 + 1));
             g.slices.extend(g.slice_new.take());
+            for e in &mut g.derefs {
+                if e.reg.is_some_and(|r| defs.contains(&r)) {
+                    e.reg = None;
+                }
+            }
             if let Some((r, o)) = g.objnew.take()
                 && let Some(k) = g.known.get_mut(r.0 as usize)
             {
@@ -3720,9 +3798,21 @@ fn gen_func(
         }
         if native && !cheap_now {
             for t in targets(&inst) {
-                if ways[t] == 1 {
+                // Through blocks of a lone jump too, which may be made after the block they lead to.
+                let mut t = t;
+                for _ in 0..8 {
+                    if ways[t] != 1 {
+                        break;
+                    }
                     inherit[t] = Some(g.known.clone());
                     inherit_iv[t] = Some(g.iv.clone());
+                    match f.code.get(t) {
+                        Some(Inst::Br { .. }) if leader[t] => match targets(&f.code[t])[..] {
+                            [u] => t = u,
+                            _ => break,
+                        },
+                        _ => break,
+                    }
                 }
             }
         }
@@ -4390,7 +4480,10 @@ fn gen_func(
                     g.wait_same(at as u32, edge);
                 }
             }
-            Inst::Deref { dst, handle, .. } => g.deref(pc, &inst, dst, handle),
+            Inst::Deref { dst, handle, .. } => {
+                let slot = handle_slot(f, &leader, i, handle, &g.known);
+                g.deref(pc, &inst, dst, handle, slot)
+            }
             Inst::Cat {
                 dst,
                 n,
@@ -13747,9 +13840,66 @@ impl Gen<'_> {
     /// holds the value (bits 32 and up of it are the object's index) and the address is the
     /// entry's, inline; else `yavs_rt_fast` finds the object and enters it with the value, and
     /// where that fails the interpreter executes the instruction (its error).
-    fn deref(&mut self, pc: u32, i: &Inst, dst: Reg, handle: Reg) {
-        let (slow, join) = self.slow_path(pc, i);
+    fn deref(&mut self, pc: u32, i: &Inst, dst: Reg, handle: Reg, slot: Option<u64>) {
         let h = self.ld(handle);
+        // A native frame's `Deref` found before whose object is still in hand (nothing since
+        // could free or move it): the same handle value designates that object, a value loaded
+        // from the same slot may.
+        let mutant = deref_mutant();
+        let held = self.nat.as_ref().and_then(|_| {
+            self.derefs.iter().rev().find_map(|e| {
+                let kept = matches!(self.known.get(e.dst.0 as usize),
+                    Some(Some(Known::Heap(Some(k)))) if k.hi == e.obj.hi);
+                let same = e.reg == Some(handle) || e.h == h;
+                ((kept || mutant == Some("stale")) && (same || slot.is_some() && e.slot == slot))
+                    .then_some((if same { h } else { e.h }, e.obj))
+            })
+        });
+        let Some((h0, o)) = held else {
+            return self.deref_lookup(pc, i, dst, handle, h, slot);
+        };
+        note_site(11);
+        let off = self.c64(0);
+        if h0 == h || mutant == Some("nocmp") {
+            self.st(dst, o.hi);
+            self.objnew = Some((dst, ObjRef { off, ..o }));
+            return;
+        }
+        // Another value: one compare, the lookup only when it differs.
+        let (reuse, other, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let ps = [0; 3].map(|_| self.b.append_block_param(done, I64));
+        let same = self.b.ins().icmp(IntCC::Equal, h, h0);
+        self.b.ins().brif(same, reuse, &[], other, &[]);
+        self.b.switch_to_block(reuse);
+        self.st(dst, o.hi);
+        let args = [o.ptr, o.len, o.hi].map(BlockArg::Value);
+        self.b.ins().jump(done, &args);
+        self.b.switch_to_block(other);
+        self.deref_lookup(pc, i, dst, handle, h, slot);
+        let Some((_, n)) = self.objnew else {
+            unreachable!("a native frame's lookup leaves its object in hand");
+        };
+        let args = [n.ptr, n.len, n.hi].map(BlockArg::Value);
+        self.b.ins().jump(done, &args);
+        self.b.switch_to_block(done);
+        self.derefs.pop();
+        let o = ObjRef {
+            ptr: ps[0],
+            len: ps[1],
+            hi: ps[2],
+            off,
+        };
+        self.note_deref(slot, handle, h, dst, o);
+        self.objnew = Some((dst, o));
+    }
+
+    /// `deref` by the object table, for handle value `h`.
+    fn deref_lookup(&mut self, pc: u32, i: &Inst, dst: Reg, hr: Reg, h: Value, slot: Option<u64>) {
+        let (slow, join) = self.slow_path(pc, i);
         // The heap's word by the handle's tag byte (`Mem::keys`): its low half moves the scaled
         // index to the entry as `Mem::slot` does, the whole word is the entry's `tm`.
         let tb = self.b.ins().ushr_imm_s(h, 56);
@@ -13902,9 +14052,29 @@ impl Gen<'_> {
                 .b
                 .ins()
                 .load(I64, self.mf, ent, (MEM_OBJS + OBJ_LEN) as i32);
-            let off = self.c64(0);
-            self.objnew = Some((dst, ObjRef { ptr, len, hi, off }));
+            let o = ObjRef {
+                ptr,
+                len,
+                hi,
+                off: self.c64(0),
+            };
+            self.note_deref(slot, hr, h, dst, o);
+            self.objnew = Some((dst, o));
         }
+    }
+
+    /// Remember a `Deref` of handle value `h` from `slot` into `dst` (object `o`) for `deref`.
+    fn note_deref(&mut self, slot: Option<u64>, hr: Reg, h: Value, dst: Reg, o: ObjRef<Value>) {
+        if self.derefs.len() == 16 {
+            self.derefs.remove(0);
+        }
+        self.derefs.push(Found {
+            slot,
+            reg: Some(hr),
+            h,
+            dst,
+            obj: o,
+        });
     }
 
     /// A `WaitOn` and the `Suspend` after it through `yavs_rt_wait` (`TierHost::wait_suspend`).

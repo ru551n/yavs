@@ -663,6 +663,11 @@ Compiled tiers: Cranelift
      - any value
      - unset
      - ``run``
+   * - ``YAVS_CLIFT_DEREF_MUTANT``
+     - Debug builds: ``stale`` reuses the object of an earlier dereference whatever ran since, ``nocmp`` takes a handle read from the same variable as the same one. For the mutation test.
+     - ``stale``, ``nocmp``
+     - unset
+     - ``run``
    * - ``YAVS_CLIFT_NO_PROOFS``
      - Arithmetic keeps its overflow tests where intervals prove them away.
      - any value

@@ -1044,9 +1044,10 @@ fn the_sampler_names_the_caller_after_a_resumed_callee_returns() {
     assert!(seen.iter().all(|&s| s == (proc_, false)), "{seen:?}");
 }
 
-/// Counters of rising edges, one small (its registers stay with the process between
-/// activations) and one whose temporaries outgrow what a process keeps (it hands its vectors
-/// to the thread's scratch), both run for many activations with identical results.
+/// Counters of rising edges: small ones (their registers stay with the process between
+/// activations), one whose temporaries grow past the first grant but fit its share of the budget
+/// (it stays resident), and one whose temporaries outgrow its share (it hands its vectors to the
+/// thread's scratch), all run for many activations with identical results.
 #[test]
 fn processes_with_resident_and_scratch_vectors() {
     let mut pb = ProgramBuilder::new();
@@ -1055,6 +1056,7 @@ fn processes_with_resident_and_scratch_vectors() {
     let small = pb.declare("small", FuncKind::Process, None);
     let small2 = pb.declare("small2", FuncKind::Process, None);
     let big = pb.declare("big", FuncKind::Process, None);
+    let mid = pb.declare("mid", FuncKind::Process, None);
     {
         let mut fb = pb.define(clkgen);
         stmt(&mut fb, StmtKind::SigAssign);
@@ -1065,7 +1067,7 @@ fn processes_with_resident_and_scratch_vectors() {
         wait_on_loop(&mut fb, 0, BlockId(0));
         fb.finish();
     }
-    for (f, temp) in [(small, 0), (big, 4096), (small2, 0)] {
+    for (f, temp) in [(small, 0), (big, 2 << 20), (small2, 0), (mid, 4096)] {
         let mut fb = pb.define(f);
         let count = fb.local("count", int, 8, 8);
         let (b1, b2) = (fb.block(), fb.block());
@@ -1114,6 +1116,7 @@ fn processes_with_resident_and_scratch_vectors() {
         byte_sig("small", 1, 8),
         byte_sig("big", 1, 8),
         byte_sig("small2", 1, 8),
+        byte_sig("mid", 1, 8),
     ];
     d.procs = vec![
         ProcSpec {
@@ -1136,6 +1139,11 @@ fn processes_with_resident_and_scratch_vectors() {
             func: big,
             drives: vec![(2, 1)],
         },
+        ProcSpec {
+            name: "mid",
+            func: mid,
+            drives: vec![(4, 1)],
+        },
     ];
     let (lines, r) = d.run(Time::ns(1000));
     assert!(r.is_ok(), "{r:?}");
@@ -1144,7 +1152,7 @@ fn processes_with_resident_and_scratch_vectors() {
         has(&lines, "995 ns +1 big=[100, 0, 0, 0, 0, 0, 0, 0]"),
         "{lines:#?}"
     );
-    for name in ["small", "small2"] {
+    for name in ["small", "small2", "mid"] {
         let want = format!("995 ns +1 {name}=[100, 0, 0, 0, 0, 0, 0, 0]");
         assert!(has(&lines, &want), "{lines:#?}");
     }

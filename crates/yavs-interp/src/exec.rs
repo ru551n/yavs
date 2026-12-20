@@ -709,9 +709,9 @@ pub(crate) struct Machine {
     /// ([`Machine::release_scratch`]) and are empty until [`Machine::borrow_scratch`].
     released: bool,
     /// A small process keeps its registers and temporaries between activations instead of
-    /// handing them to the thread's scratch (set when it starts, [`RESIDENT_REGS`]): no
-    /// swap per activation. A process whose temporaries grow past [`RESIDENT_TEMP`] stops
-    /// being resident at its next suspension.
+    /// handing them to the thread's scratch (set when it starts, [`RESIDENT_SHARE`] of
+    /// [`RESIDENT_BUDGET`]): no swap per activation. A process whose temporaries outgrow its share
+    /// or the budget stops being resident at its next suspension (`keep_temp`).
     resident: bool,
     /// The entry function is a process (set when the process starts): its root frame needs
     /// no check of the frames it waits in ([`Machine::suspend`]).
@@ -723,6 +723,9 @@ pub(crate) struct Machine {
     /// `InterpProcess::run` tries the switch to a specialised copy: in the first lines with
     /// `execs`, which it is compared with at every activation.
     pub(crate) spec_at: u32,
+    /// Capacity of the temporary area a resident process keeps (`RESIDENT_TEMP` or more, as its
+    /// grant in `RESIDENT_USED` allows: `keep_temp`).
+    temp_keep: u32,
     /// What the frame view of compiled code reads besides the fields above, one cache line
     /// (`view_root`; it was scattered over five lines of a machine and its instance data,
     /// which cost a design of thousands of processes three cache misses per activation).
@@ -825,18 +828,15 @@ struct ViewCache {
     max_depth: u64,
 }
 
-/// Registers of a process's root frame up to which it keeps its working vectors
-/// ([`Machine::resident`]): at most 32 KB of registers per process. A process above the limit
-/// swapped its register file with the scratch at every activation, a copy from a template that is
-/// cold in the cache (neorv32's big processes: 14% of the L1 misses; 256 registers, then 2048, now
-/// 4096: its control unit's `exec_comb` has 2933 and the decompressor 3064).
-const RESIDENT_REGS: usize = 4096;
+/// A process keeps its registers and temporaries ([`Machine::resident`]) while they take at most one
+/// part in this many of `RESIDENT_BUDGET` (1.5 MB): a bigger one swaps them with the scratch at every
+/// activation (fixed limits of 256 to 4096 registers made CPU designs swap on 41% of activations).
+const RESIDENT_SHARE: usize = 64;
 /// Bytes of registers all resident processes together may keep (a design of very many processes
 /// swaps the rest through the thread's scratch as before).
 const RESIDENT_BUDGET: usize = 96 << 20;
 static RESIDENT_USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Capacity of the temporary area above which a resident process gives its vectors to the
-/// scratch.
+/// Capacity of the temporary area a resident process starts with in its grant (`Machine::temp_keep`).
 const RESIDENT_TEMP: usize = 1024;
 
 /// The working vectors of the processes running on this thread: registers and temporaries. A
@@ -1610,6 +1610,7 @@ impl Machine {
             pm: None,
             two_plans: Default::default(),
             spec_at: u32::MAX,
+            temp_keep: RESIDENT_TEMP as u32,
             hot: false,
             rscratch: heap::Refs::default(),
             published: Published::default(),
@@ -1712,7 +1713,7 @@ impl Machine {
             return;
         }
         // A resident process has no debugger (`set_resident`) and keeps its vectors.
-        if self.resident && self.temp.capacity() <= RESIDENT_TEMP {
+        if self.resident && self.temp.capacity() <= self.temp_keep as usize {
             self.temp.clear();
             if !self.troots.is_empty() {
                 self.troots.clear();
@@ -1727,6 +1728,17 @@ impl Machine {
 
     #[inline(never)]
     fn release_scratch_slow(&mut self) {
+        if self.resident && self.keep_temp() {
+            self.temp.clear();
+            if !self.troots.is_empty() {
+                self.troots.clear();
+            }
+            return;
+        }
+        if self.resident {
+            RESIDENT_USED.fetch_sub(self.resident_bytes, Ordering::Relaxed);
+            self.resident_bytes = 0;
+        }
         self.resident = false;
         self.released = true;
         if !self.troots.is_empty() {
@@ -1744,6 +1756,24 @@ impl Machine {
             e.temp = std::mem::take(&mut self.temp);
             e.key = key;
         });
+    }
+
+    /// A resident process whose temporary area grew: it keeps it when registers and temporaries
+    /// together still fit its share of the budget and the budget has room (`RESIDENT_SHARE`).
+    fn keep_temp(&mut self) -> bool {
+        let (old, cap) = (self.resident_bytes, self.temp.capacity());
+        let bytes = self.regs.v.len() * 8 + cap;
+        let fits = bytes <= RESIDENT_BUDGET / RESIDENT_SHARE
+            && RESIDENT_USED
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
+                    let n = u.saturating_sub(old) + bytes;
+                    (n <= RESIDENT_BUDGET).then_some(n)
+                })
+                .is_ok();
+        if fits {
+            (self.resident_bytes, self.temp_keep) = (bytes, cap as u32);
+        }
+        fits
     }
 
     pub(crate) fn attach(&mut self, session: Arc<DebugSession>, index: usize) {
@@ -2185,9 +2215,9 @@ impl Machine {
             self.regs.v.reserve_exact(n);
             let _ = pre.fill(&mut self.regs.v, 0);
             if self.resident {
-                let bytes = self.regs.v.len() * 8 + RESIDENT_TEMP;
+                let bytes = self.regs.v.len() * 8 + self.temp_keep as usize;
                 let old = self.resident_bytes;
-                let fits = self.regs.v.len() <= RESIDENT_REGS
+                let fits = bytes <= RESIDENT_BUDGET / RESIDENT_SHARE
                     && RESIDENT_USED
                         .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
                             let n = u.saturating_sub(old) + bytes;
@@ -2229,7 +2259,7 @@ impl Machine {
     pub(crate) fn set_resident(&mut self) {
         let bytes = self.regs.v.len() * 8 + RESIDENT_TEMP;
         self.resident = self.dbg.is_none()
-            && self.regs.v.len() <= RESIDENT_REGS
+            && bytes <= RESIDENT_BUDGET / RESIDENT_SHARE
             && RESIDENT_USED
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
                     (u + bytes <= RESIDENT_BUDGET).then_some(u + bytes)

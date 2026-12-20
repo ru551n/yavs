@@ -29,7 +29,7 @@ pub use cache::{
 };
 
 #[cfg(feature = "clift")]
-pub use lower::{BREAK, Error, Jit, compile, inline_sites, runtime_calls};
+pub use lower::{BREAK, Error, Jit, LAYOUT_MUTANT, compile, inline_sites, runtime_calls};
 
 #[cfg(feature = "clift")]
 use std::sync::Mutex;

@@ -18601,3 +18601,31 @@ Written by Claude.
 - **Test.** `crates/yavs/tests/sub_copies.rs` `plain_vectors_get_copies_only_where_their_bounds_size_objects`
   (both directions, null ranges, more than one plane block, index errors in a local sized from the argument on
   every tier; copies made for the sizing functions and not for the loop-only one).
+
+## Cranelift: layout words computed from the descriptor (yavs-clift `lower.rs` `Gen::dyn_layout`, 2026-12-20)
+
+Written by Claude (agent lukas-gr). A `LayoutOf` whose one word is read right after it (`fuse_layout`) was a call of
+`yavs_rt_layout_word` into the interpreter's layout memo. On GRLIB's default tier that was 29.8 M calls a run, every one
+a memo hit (the descriptor bytes equal to the memo's), 99.6 percent of them on two types: a bus record with one field
+of generic width (24 descriptor bytes) and the array of it (48). The cost was the call, the compare of the descriptor
+bytes and the lookup: about 3 percent of the run's instructions. A pointer key is no way out: the same address held
+other bytes 50 k times a run.
+
+- **Decision.** A type whose descriptor has at most 8 dimensions and is made of fixed parts and arrays
+  (`dyn_layout_shape`) has the word computed in the code, as `Ty::layout` does. The parts the descriptor does not decide
+  are constants when the code is made; each dimension's direction is 0 or 1, its length fits and is at most 2^32 (no
+  object is larger), else the code leaves at the `LayoutOf` and the interpreter runs it with its errors. Every value
+  carries a bound and a known alignment, so an add or a product tests overflow only where the bounds do not rule it
+  out, and a round-up is dropped where the alignment covers it. A larger descriptor keeps the memo call: the code of
+  40 dimensions would cost more than the compare.
+- **Why the bounds.** Emitted naively the code cost more than the call (GRLIB default tier 1.1 percent more
+  instructions, forced compiled 12 percent): Cranelift does not fold the overflow tests of constants. With constants
+  folded at generation, still 7.8 percent more forced compiled (an add and a test per field after a field of run-time
+  width). With bounds and alignments: GRLIB default tier 1.6 percent fewer instructions, forced compiled 0.7 percent
+  fewer (cycles 3 percent fewer, within twice the spread), output identical.
+- **Checks.** `YAVS_CLIFT_LAYOUT_CHECK` (keyed; always in debug builds) asks the memo for every computed word and aborts
+  on a difference (`yavs_rt_layout_check`). `crates/yavs-clift/tests/layout_words.rs` runs every word of a record and an
+  array of records with five run-time dimensions over edge bounds and directions (null and descending ranges, a
+  direction of 2, lengths of 2^32 and beyond, sizes past 64 bits) both ways; dropping the direction test or the
+  overflow tests (`LAYOUT_MUTANT`, debug builds) fails it. `clift_parity.rs`
+  `layout_words_computed_in_compiled_code_match_the_interpreter` covers records of generic width in VHDL.

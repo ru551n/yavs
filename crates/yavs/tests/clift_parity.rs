@@ -1201,6 +1201,102 @@ fn layouts_from_run_time_descriptors_in_compiled_code_match_the_interpreter() {
     assert!(want.out.contains("s="), "{want:?}");
 }
 
+/// Layout words computed by compiled code from a descriptor of a few dimensions
+/// (`Gen::dyn_layout`): fields after a field of generic width (a logic vector around a 64-element
+/// block, an `integer_vector`, a two-dimensional array, a nested record), read in a record and in
+/// an array of records of a function (native frame) and a process, at widths 0 (null ranges), 1,
+/// 63, 64 and 65, ascending and descending.
+const DYN_LAYOUT: &str = r#"library ieee; use ieee.std_logic_1164.all;
+entity dl is generic (N : natural := 3); end;
+architecture a of dl is
+  type m2 is array (natural range <>, natural range <>) of integer;
+  type inner is record
+    v : std_logic_vector;
+    t : integer;
+  end record;
+  type rec is record
+    h : std_logic;
+    q : std_logic_vector(1 downto 0);
+    irq : std_logic_vector;
+    w : std_logic_vector(31 downto 0);
+    iv : integer_vector;
+    mm : m2;
+    nr : inner;
+    last : integer;
+  end record;
+  type recs is array (natural range <>) of rec;
+  function sum(v : recs) return integer is
+    variable s : integer := 0;
+  begin
+    for i in v'range loop
+      s := (s * 7 + v(i).last + v(i).nr.t + v(i).irq'length + v(i).mm'length(2)) mod 99991;
+      if v(i).w(0) = '1' and v(i).h = '1' then
+        s := s + 1;
+      end if;
+    end loop;
+    return s;
+  end function;
+begin
+  process
+    variable r : rec(irq(N - 1 downto 0), iv(0 to N), mm(1 to 2, N downto 1), nr(v(0 to N)));
+    variable vs : recs(1 to 3)(irq(N - 1 downto 0), iv(0 to N), mm(1 to 2, N downto 1), nr(v(N downto 0)));
+    variable s : integer := 0;
+  begin
+    for k in 0 to 39 loop
+      r.h := '1';
+      r.w := (0 => '1', others => '0');
+      r.nr.t := 2 * k;
+      r.last := k + 7;
+      if N > 0 then
+        r.iv(N) := k;
+        r.irq(0) := '1';
+      end if;
+      for i in vs'range loop
+        vs(i).h := '1';
+        vs(i).w := (others => '1');
+        vs(i).last := k * i;
+        vs(i).nr.t := i;
+      end loop;
+      s := (s * 31 + r.last + r.nr.t + r.mm'length(2) + sum(vs)) mod 99991;
+      wait for 1 ns;
+    end loop;
+    report "s=" & integer'image(s);
+    wait;
+  end process;
+end;
+"#;
+#[test]
+fn layout_words_computed_in_compiled_code_match_the_interpreter() {
+    let dir = design("clift_dyn_layout", DYN_LAYOUT);
+    for n in ["0", "1", "3", "63", "64", "65"] {
+        let (want, got) = parity(&dir, "dl", &[&format!("-gN={n}")]);
+        assert!(
+            want.out.contains("s=") || want.err.contains("s="),
+            "{want:?}"
+        );
+        let g = format!("-gN={n}");
+        let args = [
+            "run",
+            "--std=2008",
+            "--work=work:work",
+            "--tier=clift",
+            &g,
+            "dl",
+        ];
+        let o = yavs(&dir, &[("YAVS_COUNTERS", "1")], &args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        let sites = err
+            .lines()
+            .find_map(|l| l.strip_prefix("counters: clift_layout_word_sites="))
+            .and_then(|v| v.parse::<u64>().ok());
+        assert!(sites.is_some_and(|v| v > 0), "N={n}: {err}");
+        // These records ask no layout memo (a release build counts no calls).
+        for g in got.iter().filter(|g| counted(g)) {
+            assert_eq!(calls(g, "cb_layout."), 0, "N={n}: {g:?}");
+        }
+    }
+}
+
 /// Reals rounded to integers by compiled code (`Gen::f_to_i`): halves away from zero, the largest
 /// fraction under a half, both ends of `integer`, a range-checked subtype, in a function (native
 /// frame) and in a process (frame mode); and each way out of range (the interpreter's error).

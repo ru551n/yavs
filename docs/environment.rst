@@ -658,6 +658,11 @@ Compiled tiers: Cranelift
      - any value
      - unset
      - ``run``
+   * - ``YAVS_CLIFT_LAYOUT_CHECK``
+     - Every record or array layout word that compiled code computes from a descriptor is checked against the interpreter's, a difference aborts. Always on in debug builds.
+     - any value
+     - unset
+     - ``run``
    * - ``YAVS_CLIFT_HOLD_DROP``
      - Debug builds: held regions are not asked again after a call. For the mutation test.
      - any value

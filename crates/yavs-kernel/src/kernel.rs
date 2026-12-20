@@ -828,7 +828,7 @@ struct Piece<'a> {
     lo: usize,
     slots: &'a mut [Mutex<Slot>],
     procs: &'a mut [ProcMeta],
-    armed: &'a mut [bool],
+    armed: &'a mut [Idle],
     out: Early,
 }
 
@@ -904,11 +904,6 @@ pub(crate) struct ProcMeta {
     /// An activation can be skipped when `armed` is false (`Builder::idle_skip`, set by
     /// `SimControl::new` for the processes that qualify).
     pub idle_ok: bool,
-    /// Tracked activations of an `idle_ok` process in the current window (`IDLE_WINDOW`) and how
-    /// many of them were skipped: with too few skips it is off (`idle_ok` false) until
-    /// `SimControl::idle_reprobe`.
-    pub idle_win: u16,
-    pub idle_hits: u16,
     /// What `idle_ok` was set to at the start (`idle_reprobe` restores it).
     pub idle_static: bool,
     /// The last activation: 0 unknown (or not a plain clocked activation), 1 assigned nothing,
@@ -1259,9 +1254,9 @@ pub struct SimControl {
     /// Per signal, the processes of `idle_ok` that read it: `readers[readers_start[s]..
     /// readers_start[s + 1]]` (empty without such a process).
     readers_start: Vec<u32>,
-    /// Per process: a signal it reads had an event since its last activation (`Builder::idle_skip`;
-    /// a dense array, the readers' loop of every event touches one byte per reader).
-    armed: Vec<bool>,
+    /// Per process: the idle skip's state (`Idle`; a dense array, the readers' loop of every event
+    /// touches one entry per reader, `idle_filter` no process meta).
+    armed: Vec<Idle>,
     readers: Vec<Reader>,
     reader_guards: Vec<ReaderGuard>,
     idle_active: bool,
@@ -1809,7 +1804,7 @@ impl SimControl {
             guard_readers,
             guard_due: Vec::new(),
             readers_start,
-            armed: vec![true; procs.len()],
+            armed: vec![Idle::default(); procs.len()],
             readers,
             reader_guards,
             idle_active,
@@ -2710,7 +2705,7 @@ impl SimControl {
         // The elements of a signal of at most 64 that changed, when a reader of a part asks.
         let mut bits: Option<u64> = None;
         for rd in &self.readers[a..b] {
-            if self.armed[rd.p as usize] {
+            if self.armed[rd.p as usize].armed {
                 continue;
             }
             // A read of part of the signal (a field of a record pack, #686) arms only for an
@@ -2728,7 +2723,7 @@ impl SimControl {
                     changed.iter().any(|c| c.overlaps(rd.r))
                 };
             if hit && (rd.g == NO_GUARD || self.reader_guards[rd.g as usize].holds(&self.signals)) {
-                self.armed[rd.p as usize] = true;
+                self.armed[rd.p as usize].armed = true;
             }
         }
     }
@@ -2739,20 +2734,33 @@ impl SimControl {
     /// queue nothing on a signal that allows skipping, but they make a delta cycle, as the
     /// skipped activation would. With `Config::idle_check` the process runs and its activation
     /// is checked (`check_idle`).
-    fn idle_filter(&mut self, pids: &mut Vec<u32>) {
+    /// A clock batch (`batch`) never set `ProcMeta::ready` of a process it may skip, so the
+    /// decision touches only `Idle`.
+    fn idle_filter(&mut self, pids: &mut Vec<u32>, batch: bool) {
         let mut keep = 0;
         for i in 0..pids.len() {
             let p = pids[i];
-            let m = &mut self.procs[p as usize];
-            if !self.armed[p as usize] && m.idle_ok && m.idle_state != 0 && m.perm != 0 {
+            let d = &mut self.armed[p as usize];
+            debug_assert_eq!(
+                d.skip,
+                idle_code(&self.procs[p as usize]),
+                "stale idle skip state"
+            );
+            if !d.armed && d.skip != 0 {
                 self.stats.idle_skips += 1;
-                m.idle_hits = m.idle_hits.saturating_add(1);
-                m.idle_win = m.idle_win.saturating_add(1);
+                d.hits = d.hits.saturating_add(1);
+                d.win = d.win.saturating_add(1);
                 if self.cfg.idle_check {
-                    m.shadow = true;
+                    self.procs[p as usize].shadow = true;
                 } else {
-                    m.ready = false;
-                    self.empty_delta |= m.idle_state == 2;
+                    if !batch {
+                        self.procs[p as usize].ready = false;
+                    }
+                    debug_assert!(
+                        !self.procs[p as usize].ready,
+                        "a skipped process stays ready"
+                    );
+                    self.empty_delta |= d.skip == 2;
                     continue;
                 }
             }
@@ -2781,12 +2789,13 @@ impl SimControl {
 
     /// Track again the processes `note_idle` stopped tracking: their inputs may be quiet now.
     fn idle_reprobe(&mut self) {
-        for (m, armed) in self.procs.iter_mut().zip(&mut self.armed) {
+        for (m, d) in self.procs.iter_mut().zip(&mut self.armed) {
             if m.idle_static && !m.idle_ok {
                 m.idle_ok = true;
-                m.idle_win = 0;
-                m.idle_hits = 0;
-                *armed = true;
+                *d = Idle {
+                    skip: idle_code(m),
+                    ..Idle::default()
+                };
                 self.idle_live += 1;
             }
         }
@@ -3112,6 +3121,7 @@ impl SimControl {
         // e: run the resumed non-postponed processes.
         let mut ready = std::mem::take(&mut self.ready);
         self.batch_mono = std::mem::replace(&mut self.ready_mono, true);
+        let batch = self.clock_batch.is_some();
         if let Some(pids) = self.clock_batch.take() {
             ready = pids;
             self.batch_mono = true;
@@ -3127,7 +3137,7 @@ impl SimControl {
             self.ready_several = several;
         }
         if self.idle_active && !ready.is_empty() {
-            self.idle_filter(&mut ready);
+            self.idle_filter(&mut ready, batch);
         }
         self.phase(Phase::StartOfProcesses);
         // Not in the delta before the limit: its report names the processes of the last batch.
@@ -3192,7 +3202,7 @@ impl SimControl {
         for &s in &arm {
             let (a, b) = (starts[s as usize] as usize, starts[s as usize + 1] as usize);
             for rd in &self.readers[a..b] {
-                self.armed[rd.p as usize] = true;
+                self.armed[rd.p as usize].armed = true;
             }
         }
         arm.clear();
@@ -3452,7 +3462,7 @@ impl SimControl {
                 // they assign again at their next edge.
                 for d in &self.drivers {
                     if d.signal.0 == s {
-                        self.armed[d.owner.0 as usize] = true;
+                        self.armed[d.owner.0 as usize].armed = true;
                     }
                 }
             }
@@ -5312,6 +5322,7 @@ impl SimControl {
             } else {
                 meta.idle_state = 0;
                 meta.shadow = false;
+                self.armed[p as usize].skip = 0;
             }
             // The usual clocked process: it waited again on the range its resident waiter
             // already covers (`Ctx::wait_on_again`) and did nothing but schedule drivers.
@@ -5424,6 +5435,7 @@ impl SimControl {
                     self.perm_epoch += 1;
                     perm = self.perm_epoch;
                     self.procs[p as usize].perm = perm;
+                    self.armed[p as usize].skip = idle_code(&self.procs[p as usize]);
                     from_prev = again;
                 } else {
                     st.sens.clear();
@@ -5436,6 +5448,7 @@ impl SimControl {
                     }
                 }
                 self.procs[p as usize].perm = 0;
+                self.armed[p as usize].skip = 0;
                 std::mem::swap(&mut st.sens_prev, &mut st.sens);
                 st.sens.clear();
                 from_prev = true;
@@ -5939,7 +5952,7 @@ struct Reader {
 /// `SimControl::readers`: the read has no condition.
 const NO_GUARD: u32 = u32::MAX;
 
-/// The activations over which `note_idle` counts a process's skips (`ProcMeta::idle_win`).
+/// The activations over which `note_idle` counts a process's skips (`Idle::win`).
 const IDLE_WINDOW: u16 = 128;
 
 /// A clocked process of `idle_ok` finished a plain activation (committed from its own lists): the
@@ -5948,7 +5961,7 @@ const IDLE_WINDOW: u16 = 128;
 /// is checked against that first.
 fn note_idle(
     meta: &mut ProcMeta,
-    armed: &mut bool,
+    d: &mut Idle,
     signals: &[Signal],
     name: &str,
     st: &ProcState,
@@ -5957,15 +5970,16 @@ fn note_idle(
     // skipped in fewer than 3% of its activations over a window stops being tracked for a while (a
     // design whose registers always change pays for the bookkeeping and gains nothing).
     if meta.idle_state != 0 {
-        meta.idle_win = meta.idle_win.saturating_add(1);
-        if meta.idle_win >= IDLE_WINDOW {
-            let dead = meta.idle_hits < IDLE_WINDOW / 32;
-            meta.idle_win = 0;
-            meta.idle_hits = 0;
+        d.win = d.win.saturating_add(1);
+        if d.win >= IDLE_WINDOW {
+            let dead = d.hits < IDLE_WINDOW / 32;
+            d.win = 0;
+            d.hits = 0;
             if dead {
                 meta.idle_ok = false;
                 meta.idle_state = 0;
                 meta.shadow = false;
+                d.skip = 0;
                 return true;
             }
         }
@@ -6016,7 +6030,8 @@ fn note_idle(
         );
     }
     meta.idle_state = 1 + u8::from(assigned);
-    *armed = false;
+    d.skip = idle_code(meta);
+    d.armed = false;
     false
 }
 
@@ -6071,6 +6086,39 @@ fn commit_timed(
     st.deadline = None;
     stats.timed_commits += 1;
     true
+}
+
+/// A process's idle skip state, dense (`SimControl::armed`): `armed` a signal it reads had an event
+/// since its last activation; `skip` what `idle_code` gives for its meta; `win` the tracked
+/// activations of an `idle_ok` process in the current window (`IDLE_WINDOW`) and `hits` how many
+/// were skipped: with too few skips it is off (`idle_ok` false) until `SimControl::idle_reprobe`.
+#[derive(Clone, Copy)]
+struct Idle {
+    armed: bool,
+    skip: u8,
+    hits: u16,
+    win: u16,
+}
+
+impl Default for Idle {
+    fn default() -> Self {
+        Idle {
+            armed: true,
+            skip: 0,
+            hits: 0,
+            win: 0,
+        }
+    }
+}
+
+/// `ProcMeta::idle_state` of a process `idle_filter` may skip, else 0.
+#[inline(always)]
+fn idle_code(m: &ProcMeta) -> u8 {
+    if m.idle_ok && m.perm != 0 {
+        m.idle_state
+    } else {
+        0
+    }
 }
 
 /// `SimControl::wake` on the fields it touches, for a caller that holds borrows of others.

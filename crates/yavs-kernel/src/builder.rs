@@ -918,8 +918,6 @@ impl Builder {
                 tid: 0,
                 wkey: crate::process::NO_EDGE,
                 idle_ok: false,
-                idle_win: 0,
-                idle_hits: 0,
                 idle_static: false,
                 idle_state: 0,
                 shadow: false,

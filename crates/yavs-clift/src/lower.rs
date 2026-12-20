@@ -178,6 +178,7 @@ pub struct Jit {
     /// `yavs_rt_region` of a held region asked again (`Gen::hold_recheck`), same stub.
     cold_region: ClifId,
     hold_check: ClifId,
+    layout_check: ClifId,
     memo_holds: ClifId,
     rare: ClifId,
     steps: ClifId,
@@ -537,6 +538,25 @@ fn hold_check() -> bool {
     })
 }
 
+/// `YAVS_CLIFT_LAYOUT_CHECK` (always in debug builds): every layout word computed in the code is
+/// checked against the interpreter's layout memo (`yavs_rt_layout_check`).
+fn layout_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(debug_assertions) || std::env::var_os("YAVS_CLIFT_LAYOUT_CHECK").is_some()
+    })
+}
+
+/// The mutation test of `Gen::dyn_layout` (debug builds, `crates/yavs-clift/tests/layout_words.rs`):
+/// 1 drops the direction test, 2 the overflow tests, 3 only the test of a length of at most
+/// `DYN_LAYOUT_LEN`, on which the bounds that drop overflow tests rest. A mutant generates no
+/// check (`yavs_rt_layout_check` would abort the test that looks for the difference).
+pub static LAYOUT_MUTANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn layout_mutant(m: u8) -> bool {
+    cfg!(debug_assertions) && LAYOUT_MUTANT.load(Ordering::Relaxed) == m
+}
+
 /// `YAVS_CLIFT_HOLD_DROP` (debug builds, the mutation test of `crates/yavs/tests/clift_hold.rs`):
 /// regions are not asked again after a call.
 fn hold_mutant() -> bool {
@@ -788,6 +808,7 @@ impl Jit {
             (DRIVE_FLUSH, yavs_rt_drive_flush as *const u8),
             (REGION, yavs_rt_region as *const u8),
             (HOLD_CHECK, yavs_rt_hold_check as *const u8),
+            (LAYOUT_CHECK, yavs_rt_layout_check as *const u8),
             (MEMO_HOLDS, yavs_rt_memo_holds as *const u8),
             (RARE, yavs_rt_rare as *const u8),
             (STEPS, yavs_rt_steps as *const u8),
@@ -898,6 +919,7 @@ impl Jit {
             imp(TIMED_OUT, &[I64], Some(I32))?,
         ];
         let hold_check = imp(HOLD_CHECK, &[I64, I64, I64, I64, I64, I32, I64, I64], None)?;
+        let layout_check = imp(LAYOUT_CHECK, &[I64, I32, I64, I64, I32, I64], None)?;
         let memo_holds = imp(MEMO_HOLDS, &[I64, I64, I32, I64, I32, I64, I64], None)?;
         let rare = imp(RARE, &[I32], None)?;
         let steps = imp(STEPS, &[I64, I64, I64, I32, I32], Some(I32))?;
@@ -968,6 +990,7 @@ impl Jit {
             cold_deref,
             cold_region,
             hold_check,
+            layout_check,
             memo_holds,
             rare,
             steps,
@@ -1904,6 +1927,9 @@ impl Jit {
             hold_check: self
                 .module
                 .declare_func_in_func(self.hold_check, &mut ctx.func),
+            layout_check: self
+                .module
+                .declare_func_in_func(self.layout_check, &mut ctx.func),
             memo_holds: self
                 .module
                 .declare_func_in_func(self.memo_holds, &mut ctx.func),
@@ -2178,6 +2204,8 @@ struct Imports {
     cold_deref: FuncRef,
     cold_region: FuncRef,
     hold_check: FuncRef,
+    /// `yavs_rt_layout_check(env, ty, desc, dsz, k, w)`: the check mode of `Gen::dyn_layout`.
+    layout_check: FuncRef,
     /// `yavs_rt_memo_holds`: the check of an inline memo hit (debug builds).
     memo_holds: FuncRef,
     rare: FuncRef,
@@ -2942,19 +2970,130 @@ impl MemoShape {
 /// of a test merged into another or settled by an interval (a product's range, a constant-pool
 /// `Pos`), of a call of a cheap memoisable function (`MemoSig::dear`), made without the memo's
 /// probe, of an element operand of an `ieee` native read where it is (`in_place_operands`), of
-/// its result copied into an element from its words (`in_place_results`) and of a `Deref` that
-/// takes an object found before (`Gen::deref`).
-static SITES: [std::sync::atomic::AtomicUsize; 12] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 12];
+/// its result copied into an element from its words (`in_place_results`), of a `Deref` that
+/// takes an object found before (`Gen::deref`) and of a layout word computed from its descriptor
+/// (`Gen::dyn_layout`).
+static SITES: [std::sync::atomic::AtomicUsize; 13] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 13];
 
 /// `[is_x or reduction of a vector, Cat of bytes, LayoutOf from the memo, real to integer, ieee
 /// op over 64 elements, gate with the tables for metavalues, LCopy of a run-time count, merged or
 /// settled test, call without the memo's probe, element operand read in place, result copied
-/// from its words, Deref reused]` sites lowered so far (`YAVS_COUNTERS`).
-pub fn inline_sites() -> [usize; 12] {
+/// from its words, Deref reused, layout word computed]` sites lowered so far (`YAVS_COUNTERS`).
+pub fn inline_sites() -> [usize; 13] {
     SITES
         .each_ref()
         .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The most descriptor dimensions a layout word is computed from in the code (`dyn_layout`); a
+/// larger descriptor asks the interpreter's memo, which compares it (one call, a memory compare).
+const DYN_LAYOUT_DIMS: u32 = 8;
+
+/// A word of a layout `Gen::dyn_layout` computes: known when the code is made, or a value.
+#[derive(Clone, Copy)]
+enum Dv {
+    C(u64),
+    /// A value, its largest value and a power of two it is a multiple of.
+    V(Value, u128, u64),
+}
+
+impl Dv {
+    /// The largest value and a power of two the word is a multiple of.
+    fn bound(self) -> (u128, u64) {
+        match self {
+            Dv::C(0) => (0, 1 << 63),
+            Dv::C(c) => (u128::from(c), 1 << c.trailing_zeros()),
+            Dv::V(_, max, al) => (max, al),
+        }
+    }
+}
+
+/// The longest dimension `Gen::dyn_layout` computes with; a longer one asks the interpreter.
+const DYN_LAYOUT_LEN: u64 = 1 << 32;
+
+/// A layout `Gen::dyn_layout` computed: its size, alignment, element count and words (those of
+/// `Ty::layout`).
+struct DynLayout {
+    size: Dv,
+    align: u64,
+    count: Dv,
+    words: Vec<Dv>,
+}
+
+/// `l` as `Gen::dyn_layout` returns a layout.
+fn fixed_layout(l: yavs_ir::Layout) -> DynLayout {
+    let mut w = vec![l.size, l.align];
+    if l.offsets.is_empty() {
+        w.extend([l.stride, l.count]);
+    } else {
+        w.extend(&l.offsets);
+    }
+    DynLayout {
+        size: Dv::C(l.size),
+        align: l.align,
+        count: Dv::C(l.count),
+        words: w.into_iter().map(Dv::C).collect(),
+    }
+}
+
+/// The descriptor dimensions and layout words of `ty` when `Gen::dyn_layout` can compute its
+/// layout: arrays and records of fixed parts and arrays, every alignment a power of two.
+fn dyn_layout_shape(prog: &Program, ty: yavs_ir::TyId, depth: u32) -> Option<(u32, u32)> {
+    use yavs_ir::Ty;
+    let (types, consts) = (&prog.types, &prog.consts);
+    let fixed = |t: yavs_ir::TyId, d: &[u8]| {
+        Ty::layout(types, consts, t, d)
+            .ok()
+            .filter(|(l, _)| l.align.max(1).is_power_of_two())
+    };
+    let const_bytes = |c: yavs_ir::ConstId| match consts.get(c)? {
+        yavs_ir::ConstData::Bytes(b) => Some(&b[..]),
+        _ => None,
+    };
+    if depth > 16 {
+        return None;
+    }
+    if Ty::desc_size(types, ty)? == 0 {
+        let (l, _) = fixed(ty, &[])?;
+        return Some((
+            0,
+            if l.offsets.is_empty() {
+                4
+            } else {
+                2 + l.offsets.len() as u32
+            },
+        ));
+    }
+    match types.get(ty)? {
+        Ty::Array {
+            elem,
+            elem_desc,
+            dims,
+        } => {
+            let e = match elem_desc {
+                Some(c) => fixed(*elem, const_bytes(*c)?).map(|_| 0)?,
+                None => dyn_layout_shape(prog, *elem, depth + 1)?.0,
+            };
+            if let Some(n) = types.get(*elem).and_then(Ty::elem_size)
+                && !n.is_power_of_two()
+            {
+                return None;
+            }
+            Some((u32::from(*dims) + e, 4))
+        }
+        Ty::Record { fields } => {
+            let mut n = 0;
+            for f in fields {
+                n += match f.desc {
+                    Some(c) => fixed(f.ty, const_bytes(c)?).map(|_| 0)?,
+                    None => dyn_layout_shape(prog, f.ty, depth + 1)?.0,
+                };
+            }
+            Some((n, 2 + fields.len() as u32))
+        }
+        _ => None,
+    }
 }
 
 fn note_site(k: usize) {
@@ -7130,16 +7269,30 @@ impl Gen<'_> {
         self.b.set_cold_block(out);
         let d = self.ld(desc);
         let pd = self.host(d, Some(desc), Op::C(0), Op::C(dsz as u64), false, out);
-        let (tyv, dszv, kv) = (self.c32(ty.0), self.c64(dsz), self.c32(fu.k));
-        let c = self
-            .b
-            .ins()
-            .call(self.imp.layout_word, &[self.env, tyv, pd, dszv, kv]);
-        let w = self.b.inst_results(c)[0];
-        self.clear();
-        let declined = self.b.ins().icmp_imm_s(IntCC::Equal, w, -1);
         let go = self.b.create_block();
-        self.brif_split(declined, out, go);
+        // A descriptor of a few dimensions: the word computed here, as `Ty::layout` does.
+        let w = if let Some((w, okv)) = self.layout_word_inline(prog, ty, pd, fu.k) {
+            let check = self.b.create_block();
+            self.brif_split(okv, check, out);
+            self.b.switch_to_block(check);
+            if layout_check() && LAYOUT_MUTANT.load(Ordering::Relaxed) == 0 {
+                let (tyv, dszv, kv) = (self.c32(ty.0), self.c64(dsz), self.c32(fu.k));
+                (self.b.ins()).call(self.imp.layout_check, &[self.env, tyv, pd, dszv, kv, w]);
+            }
+            self.b.ins().jump(go, &[]);
+            w
+        } else {
+            let (tyv, dszv, kv) = (self.c32(ty.0), self.c64(dsz), self.c32(fu.k));
+            let c = self
+                .b
+                .ins()
+                .call(self.imp.layout_word, &[self.env, tyv, pd, dszv, kv]);
+            let w = self.b.inst_results(c)[0];
+            self.clear();
+            let declined = self.b.ins().icmp_imm_s(IntCC::Equal, w, -1);
+            self.brif_split(declined, out, go);
+            w
+        };
         self.b.switch_to_block(out);
         self.leave_at(pc);
         self.b.switch_to_block(go);
@@ -7160,6 +7313,230 @@ impl Gen<'_> {
             }
         };
         self.st(fu.out, v);
+    }
+
+    /// Word `k` of the layout of `ty` from the descriptor bytes at `p`, computed in the code
+    /// (`dyn_layout`), and whether the interpreter's tests pass; `None` where `ty` is not of that form.
+    fn layout_word_inline(
+        &mut self,
+        prog: &Program,
+        ty: yavs_ir::TyId,
+        p: Value,
+        k: u32,
+    ) -> Option<(Value, Value)> {
+        let (dims, words) = dyn_layout_shape(prog, ty, 0)?;
+        if dims > DYN_LAYOUT_DIMS || k >= words {
+            return None;
+        }
+        let mut okv = self.b.ins().iconst(I8, 1);
+        let l = self.dyn_layout(prog, ty, p, &mut 0, &mut okv)?;
+        let w = self.dv(l.words[k as usize]);
+        note_site(12);
+        Some((w, okv))
+    }
+
+    /// A `Dv` as a value.
+    fn dv(&mut self, x: Dv) -> Value {
+        match x {
+            Dv::C(c) => self.c64(c as i64),
+            Dv::V(v, ..) => v,
+        }
+    }
+
+    /// `okv` and-ed with "`o` is false" (an overflow flag).
+    fn layout_no_overflow(&mut self, okv: &mut Value, o: Value) {
+        if layout_mutant(2) {
+            return;
+        }
+        let no = self.b.ins().bxor_imm_s(o, 1);
+        *okv = self.b.ins().band(*okv, no);
+    }
+
+    /// `x + y`; a test of its overflow only where the bounds do not rule it out; `None` where two
+    /// constants overflow.
+    fn dv_add(&mut self, okv: &mut Value, x: Dv, y: Dv) -> Option<Dv> {
+        if let (Dv::C(a), Dv::C(b)) = (x, y) {
+            return Some(Dv::C(a.checked_add(b)?));
+        }
+        if let (v, Dv::C(0)) | (Dv::C(0), v) = (x, y) {
+            return Some(v);
+        }
+        let ((mx, ax), (my, ay)) = (x.bound(), y.bound());
+        let (xv, yv) = (self.dv(x), self.dv(y));
+        let max = mx + my;
+        let s = if max <= u128::from(u64::MAX) {
+            self.b.ins().iadd(xv, yv)
+        } else {
+            let (s, o) = self.b.ins().uadd_overflow(xv, yv);
+            self.layout_no_overflow(okv, o);
+            s
+        };
+        Some(Dv::V(s, max.min(u128::from(u64::MAX)), ax.min(ay)))
+    }
+
+    /// `x * y`, as `dv_add`.
+    fn dv_mul(&mut self, okv: &mut Value, x: Dv, y: Dv) -> Option<Dv> {
+        if let (Dv::C(a), Dv::C(b)) = (x, y) {
+            return Some(Dv::C(a.checked_mul(b)?));
+        }
+        if let (v, Dv::C(1)) | (Dv::C(1), v) = (x, y) {
+            return Some(v);
+        }
+        let ((mx, ax), (my, ay)) = (x.bound(), y.bound());
+        let (xv, yv) = (self.dv(x), self.dv(y));
+        let max = mx.saturating_mul(my);
+        let m = if max <= u128::from(u64::MAX) {
+            self.b.ins().imul(xv, yv)
+        } else {
+            let (m, o) = self.b.ins().umul_overflow(xv, yv);
+            self.layout_no_overflow(okv, o);
+            m
+        };
+        let al = ax.saturating_mul(ay).min(1 << 63);
+        Some(Dv::V(m, max.min(u128::from(u64::MAX)), al))
+    }
+
+    /// `x` rounded up to a multiple of the power of two `a`, as `dv_add`; nothing where `x` is
+    /// known to be a multiple of it.
+    fn dv_round(&mut self, okv: &mut Value, x: Dv, a: u64) -> Option<Dv> {
+        if a <= 1 || x.bound().1 >= a {
+            return Some(x);
+        }
+        Some(match x {
+            Dv::C(c) => Dv::C(c.checked_next_multiple_of(a)?),
+            x => match self.dv_add(okv, x, Dv::C(a - 1))? {
+                Dv::V(v, max, _) => Dv::V(self.b.ins().band_imm_s(v, -(a as i64)), max, a),
+                Dv::C(_) => return None,
+            },
+        })
+    }
+
+    /// The layout of `ty` from the descriptor bytes at `p + *at` (`*at` moved past them), as
+    /// `Ty::layout` computes it, in code: what the descriptor does not decide is a constant; `okv`
+    /// and-ed with its tests (a direction of 0 or 1, no overflow). Only for a type
+    /// `dyn_layout_shape` accepts.
+    fn dyn_layout(
+        &mut self,
+        prog: &Program,
+        ty: yavs_ir::TyId,
+        p: Value,
+        at: &mut i64,
+        okv: &mut Value,
+    ) -> Option<DynLayout> {
+        use yavs_ir::Ty;
+        let (types, consts) = (&prog.types, &prog.consts);
+        if Ty::desc_size(types, ty)? == 0 {
+            return Some(fixed_layout(Ty::layout(types, consts, ty, &[]).ok()?.0));
+        }
+        match types.get(ty)? {
+            Ty::Array {
+                elem,
+                elem_desc,
+                dims,
+            } => {
+                let mut count = Dv::C(1);
+                for _ in 0..*dims {
+                    let q = self.b.ins().iadd_imm_s(p, *at);
+                    let (l, r, dir) = self.dope_words(q);
+                    let dir_ok = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, dir, 1);
+                    let (len, fits) = self.len_of(l, r, dir);
+                    if !layout_mutant(1) {
+                        *okv = self.b.ins().band(*okv, dir_ok);
+                    }
+                    // A length of at most 2^32 (no object is larger) bounds what follows, so
+                    // only products of several dimensions test their overflow.
+                    if !layout_mutant(2) {
+                        *okv = self.b.ins().band(*okv, fits);
+                    }
+                    if !layout_mutant(2) && !layout_mutant(3) {
+                        let small = (self.b.ins()).icmp_imm_u(
+                            IntCC::UnsignedLessThanOrEqual,
+                            len,
+                            DYN_LAYOUT_LEN as i64,
+                        );
+                        *okv = self.b.ins().band(*okv, small);
+                    }
+                    let len = Dv::V(len, u128::from(DYN_LAYOUT_LEN), 1);
+                    count = self.dv_mul(okv, count, len)?;
+                    *at += 24;
+                }
+                let el = match elem_desc {
+                    Some(c) => match consts.get(*c)? {
+                        yavs_ir::ConstData::Bytes(b) => {
+                            fixed_layout(Ty::layout(types, consts, *elem, b).ok()?.0)
+                        }
+                        _ => return None,
+                    },
+                    None => self.dyn_layout(prog, *elem, p, at, okv)?,
+                };
+                if Ty::logic_leaf(types, ty).is_some() {
+                    let n = self.dv_mul(okv, count, el.count)?;
+                    // div_ceil(n, 64) * 32 cannot overflow.
+                    let size = match n {
+                        Dv::C(n) => Dv::C(n.div_ceil(64) * 32),
+                        Dv::V(n, max, _) => {
+                            let blocks = self.b.ins().ushr_imm_s(n, 6);
+                            let rest = self.b.ins().band_imm_s(n, 63);
+                            let part = self.b.ins().icmp_imm_s(IntCC::NotEqual, rest, 0);
+                            let part = self.b.ins().uextend(I64, part);
+                            let blocks = self.b.ins().iadd(blocks, part);
+                            let size = self.b.ins().ishl_imm_s(blocks, 5);
+                            Dv::V(size, (max / 64 + 1) * 32, 32)
+                        }
+                    };
+                    return Some(DynLayout {
+                        size,
+                        align: 8,
+                        count: n,
+                        words: vec![size, Dv::C(8), Dv::C(0), n],
+                    });
+                }
+                // A scalar element has its element size (`Ty::elem_size`).
+                let (esize, align) = match types.get(*elem).and_then(Ty::elem_size) {
+                    Some(n) => (Dv::C(n), n),
+                    None => (el.size, el.align),
+                };
+                let stride = self.dv_round(okv, esize, align)?;
+                let size = self.dv_mul(okv, stride, count)?;
+                Some(DynLayout {
+                    size,
+                    align,
+                    count,
+                    words: vec![size, Dv::C(align), stride, count],
+                })
+            }
+            Ty::Record { fields } => {
+                let (mut off, mut align) = (Dv::C(0), 1u64);
+                let mut words = vec![Dv::C(0), Dv::C(0)];
+                for f in fields {
+                    let fl = match f.desc {
+                        Some(c) => match consts.get(c)? {
+                            yavs_ir::ConstData::Bytes(b) => {
+                                fixed_layout(Ty::layout(types, consts, f.ty, b).ok()?.0)
+                            }
+                            _ => return None,
+                        },
+                        None => self.dyn_layout(prog, f.ty, p, at, okv)?,
+                    };
+                    off = self.dv_round(okv, off, fl.align)?;
+                    words.push(off);
+                    off = self.dv_add(okv, off, fl.size)?;
+                    align = align.max(fl.align);
+                }
+                let size = self.dv_round(okv, off, align)?;
+                (words[0], words[1]) = (size, Dv::C(align));
+                Some(DynLayout {
+                    size,
+                    align,
+                    count: Dv::C(1),
+                    words,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// `Inst::LayoutOf` of `ty` from the run-time descriptor in `desc` (`dsz` bytes, `n` words) on a

@@ -223,7 +223,8 @@ pub fn report(s: yavs_kernel::Stats, rt: Option<&yavs_interp::Runtime>) {
     // a test merged into another or settled by an interval (`clift_guard_sites`) and calls of a
     // cheap memoisable function that compiled code makes without the probe, element operands of
     // `ieee` natives read where they are and their results copied into an element from their
-    // words, a `Deref` of a native frame that takes an object found before.
+    // words, a `Deref` of a native frame that takes an object found before, and layout words
+    // computed from their descriptors.
     #[cfg(feature = "clift")]
     for (name, v) in [
         "clift_scan_sites",
@@ -238,6 +239,7 @@ pub fn report(s: yavs_kernel::Stats, rt: Option<&yavs_interp::Runtime>) {
         "clift_inplace_sites",
         "clift_inplace_result_sites",
         "clift_deref_reused_sites",
+        "clift_layout_word_sites",
     ]
     .into_iter()
     .zip(yavs_clift::inline_sites())

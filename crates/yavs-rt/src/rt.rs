@@ -27,6 +27,7 @@ pub const HOST: &str = "yavs_rt_host";
 
 pub const REGION: &str = "yavs_rt_region";
 pub const HOLD_CHECK: &str = "yavs_rt_hold_check";
+pub const LAYOUT_CHECK: &str = "yavs_rt_layout_check";
 /// A cold way of generated code ran (`yavs_rt_rare`; only builds that count, `COUNTING`).
 pub const RARE: &str = "yavs_rt_rare";
 /// The instructions of a block that never ran, in the interpreter (`yavs_rt_steps`).
@@ -2456,6 +2457,41 @@ pub unsafe extern "C" fn yavs_rt_layout_word(
             u64::MAX
         }
     }
+}
+
+/// Calls of `yavs_rt_layout_check` (test aid).
+pub static LAYOUT_CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The check mode of layout words compiled code computes (`Gen::dyn_layout`, debug builds and
+/// `YAVS_CLIFT_LAYOUT_CHECK`): word `k` it computed, `w`, against the interpreter's layout memo for
+/// the `dsz` descriptor bytes at `desc`; a difference is an internal error.
+pub unsafe extern "C" fn yavs_rt_layout_check(
+    env: *mut c_void,
+    ty: u32,
+    desc: *const u8,
+    dsz: u64,
+    k: u32,
+    w: u64,
+) {
+    LAYOUT_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let envp = env as *mut Env<'_>;
+    // SAFETY: as in `yavs_rt_layout_word`.
+    let r = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let d = std::slice::from_raw_parts(desc, dsz as usize);
+        (*envp).host.layout_word(ty, d, k)
+    }));
+    // `None` (the interpreter reports an error for this descriptor) or a panic is a difference
+    // too: the code computed a word where the interpreter has none.
+    let memo = match r {
+        Ok(Some(h)) if h == w => return,
+        Ok(Some(h)) => h.to_string(),
+        Ok(None) => "an error".to_string(),
+        Err(_) => "a panic".to_string(),
+    };
+    eprintln!(
+        "internal error: word {k} of a layout of type {ty} computed as {w}, the layout memo has {memo}: this is a bug in yavs"
+    );
+    std::process::abort();
 }
 
 /// `Inst::LayoutOf` of type `ty` from the `dsz` descriptor bytes at `desc` on a native frame

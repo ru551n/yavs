@@ -18664,3 +18664,24 @@ Written by Claude (agent lukas-var).
   have put it on the profile's `lost` list. A compile made before the gate is measured as before, and so is any link
   after it.
 - **Test.** `auto::policy_tests::a_link_before_the_count_gate_is_not_tried`.
+
+## The compiled code's store: bytes bind, indexes go last (yavs-cache `OBJ_MAX_ENTRIES`, `OBJ_LAST`, `Store::make_room`, 2026-12-20)
+
+Written by Claude (agent lukas-var).
+
+Amends the limits of "Compiled code in the compilation cache" (#505).
+
+- **Finding.** One library used for a large design in the normal mode, `--tier=clift`, `--cycle` and `--cycle
+  --two-state` pushed `obj/` past 16 384 entries at about 100 MB (4.6 KB an entry on average). The sweep removes the
+  most recently finished entries first (#1027), which took the normal mode's run-to-run profile and list of compiled
+  functions with them: the next warm run started over as a first run (90 fresh compiles, +10 percent instructions).
+- **Decision.** `OBJ_MAX_ENTRIES` is 65 536: the 256 MiB still bind first (about 57 000 entries at that mean). The
+  sweep of `obj/` takes the indexes (`OBJ_LAST`: `prof`, `list`, `route`) only after every other entry it may remove;
+  they are small and each one lost costs a whole re-profile of a program. The warning when an entry used today goes
+  (`pressed`) is unchanged.
+- **Measured.** The same sequence of modes on one fresh world: with 16 384 entries the next normal run cost 233.8 G
+  against 212.4; with this change the store held 23 229 entries, 107.7 MB, and the runs after were 212.3 to 212.4 G.
+  Listing and reading the times of 16 000 entries takes about 24 ms, so a sweep of 65 536 takes about 0.1 s, at most
+  every 5 s.
+- **Tests.** `yavs-cache` `the_indexes_of_compiled_code_go_last`; `yavs-clift` `the_list_and_the_routes_go_last_in_a_sweep`
+  and `yavs-rt` `the_profile_goes_last_in_a_sweep` keep the kinds in step.

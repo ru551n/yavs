@@ -1,0 +1,1 @@
+A library used in several modes (normal, `--cycle`, `--two-state`) keeps the profile and the list of compiled functions of each mode: the compiled code part of the cache now holds more entries and removes these small indexes last, so the next run no longer starts over as a first run.

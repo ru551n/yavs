@@ -297,6 +297,12 @@ pub(crate) fn better(base: u64, now: u64) -> bool {
 mod tests {
     use super::*;
 
+    /// The profile is an index a sweep of the store removes last.
+    #[test]
+    fn the_profile_goes_last_in_a_sweep() {
+        assert!(yavs_cache::OBJ_LAST.contains(&KIND));
+    }
+
     /// A gate no run in these tests reaches.
     const GATE: u64 = u64::MAX;
 

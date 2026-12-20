@@ -267,7 +267,8 @@ identical to a run without it, at any `--threads`.
   yavs build; #481, #505); a later run that makes a function with the same key links it instead of compiling it.
   Same rules: identical results, damaged or foreign entries ignored and compiled again, atomic writes, nothing
   stored into a directory that cannot be written, `--no-cache`, `yavs cache clean`. The directory keeps at most
-  16384 objects and 256 MiB, apart from the 4 GiB of entries, under the same rule at the limit. (The removed
+  65536 objects and 256 MiB, apart from the 4 GiB of entries, under the same rule at the limit, except that the
+  run-to-run profiles, the lists of compiled functions and the routes go only when the objects do not make room. (The removed
   LLVM tier kept its modules there as `obj-<key>.img`.) `route-<key>.img`, one per design, holds how each compiled function
   first called the others, so that an unchanged design makes the same bodies in every run (#1035).
 - `--two-state` (user, 2026-11-21 and 2026-11-23, A53, A57, A64, A65; replaces 0.21's `--cycle-exact-meta`, removed,

@@ -58,9 +58,17 @@ const TOUCH_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 /// their own, so they never push the stage entries out.
 pub const OBJ_DIR: &str = "obj";
 
-/// Entries and bytes kept in [`OBJ_DIR`].
-pub const OBJ_MAX_ENTRIES: usize = 16384;
+/// Entries and bytes kept in [`OBJ_DIR`]: the bytes are what limit it. One large design run in three
+/// modes made 16 000 entries of 4.6 KB on average, and at 16 384 entries the sweep removed the
+/// indexes of the mode run before ([`OBJ_LAST`] now go last).
+pub const OBJ_MAX_ENTRIES: usize = 65536;
 pub const OBJ_MAX_BYTES: u64 = 256 << 20;
+
+/// The kinds of [`OBJ_DIR`] a sweep removes last: the indexes of the compiled tier (the
+/// run-to-run profile of `yavs-rt`, the list of compiled functions and the routes of
+/// `yavs-clift`), each small and standing for a whole run's decisions: without them the next run
+/// starts over as a first run.
+pub const OBJ_LAST: &[&str] = &["prof", "list", "route"];
 
 /// The subdirectory of [`DIR`] that holds the machine code of cycle mode's regions
 /// ([`Store::cycle_of_library`]), under limits of its own: one design and generics make about
@@ -305,6 +313,8 @@ pub struct Store {
     count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Set when this process's puts found the store too small ([`Store::pressed`]).
     pressed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Kinds a sweep removes only when the others are not enough ([`OBJ_LAST`]).
+    last: &'static [&'static str],
 }
 
 /// [`Store::count`] before the directory was listed.
@@ -337,6 +347,7 @@ impl Store {
             direct: false,
             count: unknown(),
             pressed: Default::default(),
+            last: &[],
         }
     }
 
@@ -350,6 +361,7 @@ impl Store {
             direct: true,
             count: unknown(),
             pressed: Default::default(),
+            last: OBJ_LAST,
         }
     }
 
@@ -363,6 +375,7 @@ impl Store {
             direct: true,
             count: unknown(),
             pressed: Default::default(),
+            last: &[],
         }
     }
 
@@ -388,6 +401,7 @@ impl Store {
             direct: true,
             count: unknown(),
             pressed: Default::default(),
+            last: &[],
         }
     }
 
@@ -757,9 +771,15 @@ impl Store {
         all.sort_by_key(|e| e.1);
         let recent = all.partition_point(|e| unused_for(e.1) >= STALE_AFTER);
         let in_use = all.partition_point(|e| unused_for(e.1) >= IN_USE);
-        let stale = &all[..recent];
-        let finished = all[recent..in_use].iter().rev();
-        for (p, t, len) in stale.iter().chain(finished) {
+        let order = all[..recent].iter().chain(all[recent..in_use].iter().rev());
+        let last = |p: &PathBuf| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            self.last
+                .iter()
+                .any(|k| name.strip_prefix(k).is_some_and(|r| r.starts_with('-')))
+        };
+        let (others, kept): (Vec<_>, Vec<_>) = order.partition(|e| !last(&e.0));
+        for (p, t, len) in others.into_iter().chain(kept) {
             if goal(n, bytes) {
                 break;
             }
@@ -827,6 +847,7 @@ impl Store {
                     direct: false,
                     count: unknown(),
                     pressed: Default::default(),
+                    last: &[],
                 }
                 .clean()?;
                 c.entries += o.entries;
@@ -1261,6 +1282,49 @@ mod tests {
         assert!(s.get("t", &key("just")).is_none(), "most recent first");
         assert!(s.get("t", &key("early")).is_some());
         assert!(s.get("t", &key("now")).is_some(), "in use");
+    }
+
+    /// The indexes of the compiled code (`OBJ_LAST`) go only when the other entries are not
+    /// enough: a sweep that took the run-to-run profile and the list made the next run a first run.
+    #[test]
+    fn the_indexes_of_compiled_code_go_last() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store {
+            limits: (4, MAX_BYTES),
+            ..Store::objects_of_library(d.path())
+        };
+        let minute = std::time::Duration::from_secs(60);
+        let aged = |kind: &str, name: &str, a: std::time::Duration| {
+            s.put(kind, &key(name), b"x");
+            fs::File::options()
+                .write(true)
+                .open(s.file(kind, &key(name)))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - a)
+                .unwrap();
+            let _ = fs::remove_file(s.dir().join(SWEPT));
+        };
+        // (Asked by name, not read: a read refreshes the entry.)
+        let has = |kind: &str, name: &str| s.file(kind, &key(name)).exists();
+        // Most recently finished first, but the indexes after every other entry.
+        aged("clif", "code", 9 * minute);
+        aged("prof", "p", minute);
+        aged("list", "l", 2 * minute);
+        aged("listing", "x", 3 * minute);
+        aged("clif", "new", 30 * minute);
+        assert!(!has("listing", "x"), "not an index kind");
+        assert!(has("prof", "p") && has("list", "l"));
+        aged("route", "r", 4 * minute);
+        assert!(!has("clif", "code") && has("clif", "new"));
+        // With nothing else left to remove, an index goes too, the most recent first.
+        aged("clif", "newer", 5 * minute);
+        assert!(!has("clif", "new") && has("clif", "newer"));
+        s.put("clif", &key("now"), b"x");
+        assert!(!has("clif", "newer"));
+        let _ = fs::remove_file(s.dir().join(SWEPT));
+        s.put("clif", &key("later"), b"x");
+        assert!(!has("prof", "p") && has("list", "l") && has("route", "r"));
+        assert_eq!(s.entries().len(), 4);
     }
 
     /// A directory found full refuses new entries without being looked at again, until

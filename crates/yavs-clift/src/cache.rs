@@ -684,6 +684,12 @@ mod tests {
     /// The store is one per process (`set_cache`): the tests that set it take turns.
     static GLOBAL: Mutex<()> = Mutex::new(());
 
+    /// The list and the routes are the indexes a sweep of the store removes last.
+    #[test]
+    fn the_list_and_the_routes_go_last_in_a_sweep() {
+        assert!(yavs_cache::OBJ_LAST.contains(&LIST) && yavs_cache::OBJ_LAST.contains(&ROUTES));
+    }
+
     /// A store that ends the run is not cut short by it: the call waits for one another thread has
     /// begun (the compile thread's last store) and does not return before it is whole.
     #[test]

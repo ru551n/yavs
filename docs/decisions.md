@@ -18601,3 +18601,39 @@ Written by Claude.
 - **Test.** `crates/yavs/tests/sub_copies.rs` `plain_vectors_get_copies_only_where_their_bounds_size_objects`
   (both directions, null ranges, more than one plane block, index errors in a local sized from the argument on
   every tier; copies made for the sizing functions and not for the loop-only one).
+
+## `--tier=auto`: hot time counts the last runs (yavs-rt `profile.rs` format 9, `Worker::use_profile`, `held_window`, 2026-12-20)
+
+Written by Claude (agent lukas-var).
+
+Amends the `hot` lines of "`--tier=auto` run-to-run profile" (format 3) the way "`--tier=auto`: held time counts the
+last runs" amended the `held` lines.
+
+- **Finding.** A warm UVVM testbench whose main process (38 440 IR instructions, `ComputeFrame`) every run holds
+  (`unrepaid`) ran at 8.1 to 8.6 G instructions, except one run in each of three fresh worlds (the 11th to 13th) that ran at
+  32.5 to 32.7 G. The process is
+  on the profile's `hot` list, whose time added up every run's seen time with no bound, so after about ten runs it
+  reached the early threshold (3.9 s), that run compiled it at its first look (2 s of compile, the simulation held), and
+  the run after judged it not better and lost it for good. Outputs were equal.
+- **Decision.** A `hot` line also counts the runs it was seen in (format 9: `hot <id> <us> <runs> a|n`), and
+  `use_profile` reads an unjudged line through `held_window`, as a held line: the mean of its runs `EARLY_RUNS` times
+  once past that many runs. A line judged better keeps its sum. A profile of an earlier format is no profile (parse
+  returns none, nothing is reported), as for every earlier format change.
+- **Test.** `auto::policy_tests::the_profile_counts_the_hot_time_of_the_last_runs` (30 runs through `profile::next`,
+  render and parse: never early below the window's mean, early above it, a judged line stays early); profile parse tests
+  for the old format and wrong field counts.
+
+## `--tier=auto`: no trial of a link before the count gate (yavs-rt `auto.rs` `Worker::tries`, 2026-12-20)
+
+Written by Claude (agent lukas-var).
+
+- **Finding.** In a warm run of a long program (about 210 G instructions), a clocked process the sampler compiled from
+  the cache in the first 100 ms with one early look (an eighth of a few looks) was measured (`trial`): 250 ms of
+  windows during which the compile thread held every other link and the looks paused. The count gate then opened at
+  about 730 ms of simulation CPU instead of 470, and the run cost 216.3 G against 212.0 (5 to 6 runs in 32). The
+  verdict was "not measurable" every time.
+- **Decision.** Code linked from the cache before the count gate is not measured, on the probe path and for a sampled
+  compile whose root the cache held, as a first link is not: the run that compiled it was measured, and a loss would
+  have put it on the profile's `lost` list. A compile made before the gate is measured as before, and so is any link
+  after it.
+- **Test.** `auto::policy_tests::a_link_before_the_count_gate_is_not_tried`.

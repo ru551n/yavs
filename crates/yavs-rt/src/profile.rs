@@ -42,8 +42,9 @@ pub(crate) const HELD_MAX: usize = 1024;
 pub(crate) const LEFT_MAX: usize = 1024;
 
 /// Version 4 adds the `held` lines, 5 the `ran` lines, 6 the `made` lines, 7 the `work` and `long`
-/// lines, 8 the `left` lines; a profile of an earlier version is no profile (`parse`).
-const HEAD: &str = "yavs-auto-profile 8";
+/// lines, 8 the `left` lines, 9 the runs on the `hot` lines; a profile of an earlier version is no
+/// profile (`parse`).
+const HEAD: &str = "yavs-auto-profile 9";
 
 /// What the earlier runs of a program left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,9 +58,9 @@ pub(crate) struct Profile {
     /// what the cache lists (`Worker::long_before`).
     pub long: bool,
     /// Functions to compile when first seen: id, microseconds the runs saw it (summed over the runs
-    /// since it became hot, #679), and whether a run that compiled it early was judged better than
-    /// the run before. The hottest first.
-    pub hot: Vec<(u32, u64, bool)>,
+    /// since it became hot, #679), in how many runs, and whether a run that compiled it early was
+    /// judged better than the run before. The hottest first.
+    pub hot: Vec<(u32, u64, u32, bool)>,
     /// Functions not compiled early: a trial took their compiled code back, or the run that
     /// compiled them early was not better. The oldest first.
     pub lost: Vec<u32>,
@@ -91,8 +92,8 @@ impl Profile {
         if self.long {
             s += "long\n";
         }
-        for (id, us, ok) in &self.hot {
-            s += &format!("hot {id} {us} {}\n", if *ok { 'a' } else { 'n' });
+        for (id, us, runs, ok) in &self.hot {
+            s += &format!("hot {id} {us} {runs} {}\n", if *ok { 'a' } else { 'n' });
         }
         for id in &self.lost {
             s += &format!("lost {id}\n");
@@ -120,7 +121,7 @@ impl Profile {
         self.hot = self
             .hot
             .iter()
-            .filter_map(|&(id, us, ok)| Some((f(id)?, us, ok)))
+            .filter_map(|&(id, us, runs, ok)| Some((f(id)?, us, runs, ok)))
             .collect();
         self.lost = self.lost.iter().filter_map(|&id| f(id)).collect();
         self.held = self
@@ -149,12 +150,13 @@ impl Profile {
                 "long" => p.long = true,
                 "hot" => {
                     let (id, us) = (u32::try_from(num(&mut w)?).ok()?, num(&mut w)?);
+                    let runs = u32::try_from(num(&mut w)?).ok()?;
                     let ok = match w.next()? {
                         "a" => true,
                         "n" => false,
                         _ => return None,
                     };
-                    p.hot.push((id, us, ok));
+                    p.hot.push((id, us, runs, ok));
                 }
                 "lost" => p.lost.push(u32::try_from(num(&mut w)?).ok()?),
                 "ran" => p.ran.push(u32::try_from(num(&mut w)?).ok()?),
@@ -228,7 +230,7 @@ pub(crate) fn next(earlier: &Profile, snap: &Snapshot, cpu: u64, work: u64, gate
         .early
         .iter()
         .copied()
-        .filter(|b| p.hot.iter().any(|h| h.0 == *b && !h.2))
+        .filter(|b| p.hot.iter().any(|h| h.0 == *b && !h.3))
         .collect();
     tried.sort_unstable();
     tried.dedup();
@@ -238,7 +240,7 @@ pub(crate) fn next(earlier: &Profile, snap: &Snapshot, cpu: u64, work: u64, gate
             p.hot
                 .iter_mut()
                 .filter(|h| tried.contains(&h.0))
-                .for_each(|h| h.2 = true);
+                .for_each(|h| h.3 = true);
             (p.base, p.work) = (Some(cpu), Some(work));
         }
         (false, _) => tried
@@ -249,11 +251,12 @@ pub(crate) fn next(earlier: &Profile, snap: &Snapshot, cpu: u64, work: u64, gate
     let floor = HOT_MIN_US.max(snap.total / HOT_DIV);
     for &(b, us) in &snap.seen {
         if let Some(h) = p.hot.iter_mut().find(|h| h.0 == b) {
-            // The time of the runs adds up until it repays the compile (`Worker::load_profile`); a
-            // function compiled early has passed that already.
+            // The time of the runs adds up until it repays the compile (`Worker::use_profile`, over
+            // the last `EARLY_RUNS` runs); a function compiled early has passed that already.
             h.1 = h.1.saturating_add(us);
+            h.2 = h.2.saturating_add(1);
         } else if us >= floor && !p.lost.contains(&b) {
-            p.hot.push((b, us, false));
+            p.hot.push((b, us, 1, false));
         }
     }
     p.hot.sort_by_key(|h| (std::cmp::Reverse(h.1), h.0));
@@ -303,7 +306,7 @@ mod tests {
             base: Some(1_500_000),
             work: Some(900_000),
             long: true,
-            hot: vec![(12, 900_000, true), (7, 40_000, false)],
+            hot: vec![(12, 900_000, 3, true), (7, 40_000, 1, false)],
             lost: vec![3, 9],
             held: vec![(4, 3_000, 2)],
             ran: vec![8, 2, 5],
@@ -335,8 +338,12 @@ mod tests {
             "yavs-auto-profile 6\nbase 5\n",
             // So is version 7 (no `left` lines).
             "yavs-auto-profile 7\nbase 5\n",
-            "yavs-auto-profile 8\nlong 1\n",
-            "yavs-auto-profile 8\nleft x\n",
+            "yavs-auto-profile 9\nlong 1\n",
+            "yavs-auto-profile 9\nleft x\n",
+            // Version 8 (no runs on the `hot` lines) is a miss too, and a hot line without them.
+            "yavs-auto-profile 8\nbase 5\nhot 1 2 a\n",
+            "yavs-auto-profile 9\nhot 1 2 a\n",
+            "yavs-auto-profile 9\nhot 1 2 3 a 4\n",
         ] {
             assert_eq!(Profile::parse(bad), None, "{bad:?}");
         }
@@ -415,7 +422,7 @@ mod tests {
             GATE,
         );
         // 7 is under 20 ms and under a thirty-second of the run.
-        assert_eq!(one.hot, [(5, 400_000, false), (6, 90_000, false)]);
+        assert_eq!(one.hot, [(5, 400_000, 1, false), (6, 90_000, 1, false)]);
         assert_eq!(one.base, Some(2_000_000));
         // A run that compiled 5 and 6 early and took 30 percent less keeps them.
         let kept = next(
@@ -425,7 +432,7 @@ mod tests {
             1_400_000,
             GATE,
         );
-        assert_eq!(kept.hot, [(5, 700_000, true), (6, 170_000, true)]);
+        assert_eq!(kept.hot, [(5, 700_000, 2, true), (6, 170_000, 2, true)]);
         assert_eq!(kept.base, Some(1_400_000));
         assert!(kept.lost.is_empty());
         // One that took as long loses them: out of the hot ones and on the list of losers.
@@ -455,7 +462,7 @@ mod tests {
             2_050_000,
             GATE,
         );
-        assert_eq!(paid.hot, [(6, 180_000, false)]);
+        assert_eq!(paid.hot, [(6, 180_000, 2, false)]);
         assert_eq!(paid.lost, [5]);
         assert_eq!(paid.base, Some(2_000_000));
         // Judged ones are not judged again; a new hot function is tried on top of them.
@@ -469,9 +476,9 @@ mod tests {
         assert_eq!(
             more.hot,
             [
-                (5, 1_000_000, true),
-                (6, 250_000, true),
-                (8, 120_000, false)
+                (5, 1_000_000, 3, true),
+                (6, 250_000, 3, true),
+                (8, 120_000, 1, false)
             ]
         );
         assert_eq!(more.base, Some(1_410_000));
@@ -483,7 +490,7 @@ mod tests {
             1_300_000,
             GATE,
         );
-        assert_eq!(trial.hot, [(5, 1_000_000, true)]);
+        assert_eq!(trial.hot, [(5, 1_000_000, 3, true)]);
         assert_eq!(trial.lost, [6]);
         // A run that compiled nothing early adds its seen time to the hot ones' (#679).
         let two = next(
@@ -493,7 +500,7 @@ mod tests {
             2_000_000,
             GATE,
         );
-        assert_eq!(two.hot, [(5, 780_000, false), (6, 90_000, false)]);
+        assert_eq!(two.hot, [(5, 780_000, 2, false), (6, 90_000, 1, false)]);
         // A lost function is not hot again.
         let again = next(
             &lost,
